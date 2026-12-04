@@ -21,6 +21,28 @@
 #include "usart.h"
 
 /* USER CODE BEGIN 0 */
+#include "cmsis_os2.h"
+
+static osMutexId_t console_lock;
+
+void Console_InitLock(void)
+{
+  const osMutexAttr_t attributes = {.attr_bits = osMutexPrioInherit};
+  console_lock = osMutexNew(&attributes);
+  if (console_lock == NULL)
+    Error_Handler();
+}
+
+void Console_Lock(void)
+{
+  if (osMutexAcquire(console_lock, osWaitForever) != osOK)
+    Error_Handler();
+}
+
+void Console_Unlock(void)
+{
+  (void)osMutexRelease(console_lock);
+}
 
 /* USER CODE END 0 */
 

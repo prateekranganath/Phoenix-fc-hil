@@ -1,6 +1,45 @@
 #ifndef HIL_LINK_H
 #define HIL_LINK_H
 
-void HilLink_LoopbackTask(void *argument);
+#include "hil_sensor.h"
+
+/* Define HIL_LINK_LOOPBACK=1 for the USART1 DMA echo bench build. */
+#ifndef HIL_LINK_LOOPBACK
+#define HIL_LINK_LOOPBACK 0
+#endif
+
+#ifndef HIL_LINK_BENCH_TELEMETRY
+#define HIL_LINK_BENCH_TELEMETRY 0
+#endif
+
+#if HIL_LINK_LOOPBACK && HIL_LINK_BENCH_TELEMETRY
+#error "Select either HIL loopback or bench telemetry"
+#endif
+
+void HilLink_Task(void *argument);
+
+#if !HIL_LINK_LOOPBACK
+typedef struct
+{
+  uint32_t bytes;
+  uint32_t parsed;
+  uint32_t invalid;
+} HilRxCounts;
+
+HilRxCounts HilLink_GetRxCounts(void);
+
+/* Copies the latest complete sample. Call from task context.
+ * Returns false before the first sample or after a transport failure.
+ * The caller is responsible for checking freshness.
+ */
+bool HilLink_GetLatestSensor(HilSensorSample *sample);
+#endif
+
+#if HIL_LINK_BENCH_TELEMETRY
+#include "hil_bench_attitude.h"
+
+/* Latest-only queue for bench telemetry. Call from task context. */
+void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude);
+#endif
 
 #endif

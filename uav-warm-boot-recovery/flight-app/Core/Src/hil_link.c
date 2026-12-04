@@ -5,19 +5,111 @@
 #include "task.h"
 #include "usart.h"
 
-#include <stdbool.h>
 #include <string.h>
 
 #define RX_BUFFER_SIZE 512U
 #define RX_PROGRESS    (1U << 0)
-#define TX_COMPLETE    (1U << 1)
 #define UART_ERROR     (1U << 2)
+#define MAX_RESTARTS   3U
+#define RESTART_DELAY  pdMS_TO_TICKS(10U)
+#define RESTART_WINDOW pdMS_TO_TICKS(1000U)
+
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#define TX_COMPLETE    (1U << 1)
+#endif
+#if HIL_LINK_BENCH_TELEMETRY
+#define TX_PENDING     (1U << 3)
+#endif
 
 static uint8_t rx_buffer[RX_BUFFER_SIZE];
-static uint8_t tx_buffer[RX_BUFFER_SIZE];
+/* Keep a stable copy while TX DMA runs or the parser handles the bytes. */
+static uint8_t rx_staging[RX_BUFFER_SIZE];
 
-static osThreadId_t volatile loopback_task;
+/* The callback counters have one writer (the USART1/DMA IRQs at equal priority).
+ * The link task owns the other counters. Inspect them over SWD.
+ */
+static volatile struct
+{
+  uint32_t uart_error_events;
+  uint32_t last_uart_error;
+  uint32_t parity_errors;
+  uint32_t noise_errors;
+  uint32_t framing_errors;
+  uint32_t uart_overruns;
+  uint32_t dma_errors;
+  uint32_t ring_overruns;
+  uint32_t rx_start_failures;
+  uint32_t tx_start_failures;
+  uint32_t restart_attempts;
+  uint32_t unread_samples_replaced;
+  uint32_t stack_low_water_bytes;
+} hil_link_debug;
+
+#if !HIL_LINK_LOOPBACK
+static HilRxCounts rx_counts;
+
+HilRxCounts HilLink_GetRxCounts(void)
+{
+  taskENTER_CRITICAL();
+  HilRxCounts counts = rx_counts;
+  taskEXIT_CRITICAL();
+  return counts;
+}
+
+static HilSensorSample latest_sensor;
+static bool latest_sensor_valid;
+static bool latest_sensor_read;
+
+bool HilLink_GetLatestSensor(HilSensorSample *sample)
+{
+  taskENTER_CRITICAL();
+  bool valid = latest_sensor_valid;
+  if (valid)
+  {
+    *sample = latest_sensor;
+    latest_sensor_read = true;
+  }
+  taskEXIT_CRITICAL();
+  return valid;
+}
+#endif
+
+static osThreadId_t volatile link_task;
+static volatile bool link_active;
 static volatile uint32_t rx_produced;
+
+#if HIL_LINK_BENCH_TELEMETRY
+static HilBenchAttitude pending_attitude;
+static bool attitude_pending;
+/* Byte zero can resynchronize the receiver after an interrupted TX. */
+static uint8_t attitude_tx_buffer[1U + HIL_BENCH_ATTITUDE_WIRE_SIZE];
+
+void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude)
+{
+  taskENTER_CRITICAL();
+  if (link_active)
+  {
+    pending_attitude = *attitude;
+    attitude_pending = true;
+    /* Keep the task handle valid until the notification has been posted. */
+    (void)osThreadFlagsSet(link_task, TX_PENDING);
+  }
+  taskEXIT_CRITICAL();
+}
+
+static bool take_pending_attitude(HilBenchAttitude *attitude)
+{
+  taskENTER_CRITICAL();
+  bool pending = attitude_pending;
+  if (pending)
+  {
+    *attitude = pending_attitude;
+    attitude_pending = false;
+  }
+  taskEXIT_CRITICAL();
+  return pending;
+}
+#endif
 
 /* The UART and DMA interrupts share a preemption priority.
  * Task-side sampling holds a critical section to serialize with them.
@@ -48,43 +140,75 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *uart, uint16_t size)
 {
   (void)size;
 
-  if (uart == &huart1 && loopback_task != NULL)
+  if (uart == &huart1 && link_active)
   {
     sample_rx_progress();
-    osThreadFlagsSet(loopback_task, RX_PROGRESS);
+    osThreadFlagsSet(link_task, RX_PROGRESS);
   }
 }
 
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart)
 {
-  if (uart == &huart1 && loopback_task != NULL)
+  if (uart == &huart1 && link_active)
   {
-    osThreadFlagsSet(loopback_task, TX_COMPLETE);
+    osThreadFlagsSet(link_task, TX_COMPLETE);
   }
 }
+#endif
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
 {
-  if (uart == &huart1 && loopback_task != NULL)
+  if (uart == &huart1 && link_active)
   {
-    osThreadFlagsSet(loopback_task, UART_ERROR);
+    uint32_t error = uart->ErrorCode;
+    ++hil_link_debug.uart_error_events;
+    hil_link_debug.last_uart_error = error;
+    hil_link_debug.parity_errors += (error & HAL_UART_ERROR_PE) != 0U;
+    hil_link_debug.noise_errors += (error & HAL_UART_ERROR_NE) != 0U;
+    hil_link_debug.framing_errors += (error & HAL_UART_ERROR_FE) != 0U;
+    hil_link_debug.uart_overruns += (error & HAL_UART_ERROR_ORE) != 0U;
+    hil_link_debug.dma_errors += (error & HAL_UART_ERROR_DMA) != 0U;
+    osThreadFlagsSet(link_task, UART_ERROR);
   }
 }
 
-static const char *run_loopback(void)
+static const char *run_link(void)
 {
   uint32_t consumed = 0U;
+  uint32_t wait_flags = RX_PROGRESS | UART_ERROR;
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+  wait_flags |= TX_COMPLETE;
   bool tx_busy = false;
+#endif
+#if HIL_LINK_BENCH_TELEMETRY
+  wait_flags |= TX_PENDING;
+  bool sync_tx = hil_link_debug.restart_attempts != 0U;
+#endif
+#if !HIL_LINK_LOOPBACK
+  HilSensorParser parser = {0};
+#endif
 
-  if (HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_buffer, sizeof(rx_buffer)) != HAL_OK)
+  /* No callbacks from an old transfer may change the new cursor or TX state. */
+  if ((osThreadFlagsClear(wait_flags) & osFlagsError) != 0U)
   {
+    return "task notification clear failed";
+  }
+  taskENTER_CRITICAL();
+  rx_produced = 0U;
+  link_active = true;
+  HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_buffer, sizeof(rx_buffer));
+  taskEXIT_CRITICAL();
+  if (status != HAL_OK)
+  {
+    ++hil_link_debug.rx_start_failures;
     return "RX DMA start failed";
   }
 
+  uint32_t last_stack_check = osKernelGetTickCount();
   for (;;)
   {
-    uint32_t flags = osThreadFlagsWait(RX_PROGRESS | TX_COMPLETE | UART_ERROR,
-                                       osFlagsWaitAny, osWaitForever);
+    uint32_t flags = osThreadFlagsWait(wait_flags, osFlagsWaitAny, osWaitForever);
     if ((flags & osFlagsError) != 0U)
     {
       return "task notification failed";
@@ -93,17 +217,48 @@ static const char *run_loopback(void)
     {
       return "UART or DMA error";
     }
+    uint32_t now = osKernelGetTickCount();
+    if (now - last_stack_check >= pdMS_TO_TICKS(100U))
+    {
+      hil_link_debug.stack_low_water_bytes = osThreadGetStackSpace(link_task);
+      last_stack_check = now;
+    }
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
     if ((flags & TX_COMPLETE) != 0U)
     {
       tx_busy = false;
     }
+#endif
+#if HIL_LINK_BENCH_TELEMETRY
+    HilBenchAttitude attitude;
+    if (!tx_busy && take_pending_attitude(&attitude))
+    {
+      HilBenchAttitude_Encode(&attitude, &attitude_tx_buffer[1]);
+      uint16_t offset = sync_tx ? 0U : 1U;
+      if (HAL_UART_Transmit_DMA(&huart1, &attitude_tx_buffer[offset],
+                               (uint16_t)(sizeof(attitude_tx_buffer) - offset)) != HAL_OK)
+      {
+        ++hil_link_debug.tx_start_failures;
+        return "bench telemetry TX DMA start failed";
+      }
+      sync_tx = false;
+      tx_busy = true;
+    }
+#endif
 
     uint32_t available = rx_progress_from_task() - consumed;
     if (available > RX_BUFFER_SIZE)
     {
+      ++hil_link_debug.ring_overruns;
       return "RX buffer overrun";
     }
-    if (available == 0U || tx_busy)
+#if HIL_LINK_LOOPBACK
+    if (tx_busy)
+    {
+      continue;
+    }
+#endif
+    if (available == 0U)
     {
       continue;
     }
@@ -111,37 +266,111 @@ static const char *run_loopback(void)
     const volatile uint8_t *dma_data = rx_buffer;
     for (uint32_t index = 0U; index < available; ++index)
     {
-      tx_buffer[index] = dma_data[(consumed + index) % RX_BUFFER_SIZE];
+      rx_staging[index] = dma_data[(consumed + index) % RX_BUFFER_SIZE];
     }
     if (rx_progress_from_task() - consumed > RX_BUFFER_SIZE)
     {
+      ++hil_link_debug.ring_overruns;
       return "RX buffer overrun during copy";
     }
 
-    if (HAL_UART_Transmit_DMA(&huart1, tx_buffer, (uint16_t)available) != HAL_OK)
+#if HIL_LINK_LOOPBACK
+    if (HAL_UART_Transmit_DMA(&huart1, rx_staging, (uint16_t)available) != HAL_OK)
     {
+      ++hil_link_debug.tx_start_failures;
       return "TX DMA start failed";
     }
-    consumed += available;
     tx_busy = true;
+#else
+    rx_counts.bytes += available;
+    HilSensorSample sample;
+    for (uint32_t index = 0U; index < available; ++index)
+    {
+      bool ends_frame = rx_staging[index] == 0U && parser.length != 0U;
+      if (HilSensor_PushByte(&parser, rx_staging[index], &sample))
+      {
+        taskENTER_CRITICAL();
+        if (latest_sensor_valid && !latest_sensor_read)
+        {
+          ++hil_link_debug.unread_samples_replaced;
+        }
+        ++rx_counts.parsed;
+        latest_sensor = sample;
+        latest_sensor_valid = true;
+        latest_sensor_read = false;
+        taskEXIT_CRITICAL();
+      }
+      else if (ends_frame)
+      {
+        ++rx_counts.invalid;
+      }
+    }
+#endif
+    consumed += available;
   }
 }
 
-void HilLink_LoopbackTask(void *argument)
+static HAL_StatusTypeDef stop_link(void)
+{
+  taskENTER_CRITICAL();
+  link_active = false;
+#if !HIL_LINK_LOOPBACK
+  latest_sensor_valid = false;
+#endif
+#if HIL_LINK_BENCH_TELEMETRY
+  attitude_pending = false;
+#endif
+  taskEXIT_CRITICAL();
+
+  /* Reset both DMA directions. A DMA fault can end both HAL transfers. */
+  return HAL_UART_Abort(&huart1);
+}
+
+static void report_error(const char *error, bool retry)
+{
+#if HIL_LINK_LOOPBACK
+  static const uint8_t prefix[] = "USART1 loopback: ";
+#else
+  static const uint8_t prefix[] = "USART1 HIL: ";
+#endif
+  static const uint8_t retry_text[] = " (restarting)\r\n";
+  static const uint8_t stop_text[] = " (stopped)\r\n";
+  Console_Lock();
+  (void)HAL_UART_Transmit(&huart2, prefix, sizeof(prefix) - 1U, 100U);
+  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)error, (uint16_t)strlen(error), 100U);
+  (void)HAL_UART_Transmit(&huart2, retry ? retry_text : stop_text,
+                          retry ? sizeof(retry_text) - 1U : sizeof(stop_text) - 1U, 100U);
+  Console_Unlock();
+}
+
+void HilLink_Task(void *argument)
 {
   (void)argument;
 
-  loopback_task = osThreadGetId();
-  const char *error = run_loopback();
+  link_task = osThreadGetId();
+  uint32_t previous_fault = osKernelGetTickCount();
+  uint32_t restarts = 0U;
+  for (;;)
+  {
+    const char *error = run_link();
+    uint32_t now = osKernelGetTickCount();
+    if (now - previous_fault >= RESTART_WINDOW)
+    {
+      restarts = 0U;
+    }
+    previous_fault = now;
 
-  /* Stop after the first failure so a corrupted run cannot appear to pass. */
-  loopback_task = NULL;
-  (void)HAL_UART_Abort(&huart1);
-
-  static const uint8_t prefix[] = "USART1 loopback: ";
-  static const uint8_t newline[] = "\r\n";
-  (void)HAL_UART_Transmit(&huart2, prefix, sizeof(prefix) - 1U, 100U);
-  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)error, (uint16_t)strlen(error), 100U);
-  (void)HAL_UART_Transmit(&huart2, newline, sizeof(newline) - 1U, 100U);
+    bool retry = stop_link() == HAL_OK && restarts < MAX_RESTARTS;
+    hil_link_debug.stack_low_water_bytes = osThreadGetStackSpace(link_task);
+    report_error(error, retry);
+    if (!retry)
+    {
+      break;
+    }
+    ++restarts;
+    ++hil_link_debug.restart_attempts;
+    osDelay(RESTART_DELAY);
+  }
+  link_task = NULL;
   osThreadExit();
 }
