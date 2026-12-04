@@ -1,57 +1,48 @@
-# Phoenix FC: UAV Warm-Boot Recovery with Hardware-in-the-Loop
+# Phoenix FC
 
-Deterministic warm-boot recovery for a UAV flight controller on an **STM32F446RE**, tested in closed loop against a real-time quadcopter simulator.
+**Warm-boot recovery for an STM32F446RE flight controller, tested against a real-time quadcopter simulator.**
 
-When a watchdog (IWDG or WWDG) resets the flight controller mid-flight, a normal boot repeats a 2–3 s gyro calibration while the vehicle falls out of the sky. This project's flight controller tells a cold power-on apart from a watchdog reset. On a warm boot it restores its last attitude checkpoint from retained SRAM, checks that it is still trustworthy, and resumes control within milliseconds. The simulator keeps flying the vehicle through the outage, so every reset has a measurable physical cost.
+`STM32F446RE` · `FreeRTOS + HAL` · `200 Hz sensor stream` · `921600 baud USART`
 
-## What's in this repo
+Phoenix FC studies how quickly a flight controller can resume valid control after a reset and how much attitude error accumulates during the outage. The simulator advances the vehicle throughout the reset, so each interruption has a measurable effect on the flight.
 
-| Folder | What it is | Language | Details |
-| --- | --- | --- | --- |
-| [`uav-warmboot-hil/`](uav-warmboot-hil/) | 6-DOF simulator, software twin of the firmware, wire-protocol bridge, 3D mission dashboard | Python, TypeScript | [uav-warmboot-hil/README.md](uav-warmboot-hil/README.md) |
-| [`uav-warm-boot-recovery/`](uav-warm-boot-recovery/) | Flight-controller firmware (STM32CubeIDE, FreeRTOS, HAL) and the HIL protocol definition | C | [uav-warm-boot-recovery/README.md](uav-warm-boot-recovery/README.md) |
+**Current milestone.** The NUCLEO-F446RE flies the simulated quadcopter in closed loop. Application-level checkpoint recovery is implemented in C, and the quiet-hover software-reset scenario has been exercised in the Python port. Board-level recovery timing and IWDG/WWDG trials are pending.
+
+## How it works
 
 ```mermaid
 flowchart LR
-    subgraph HIL["uav-warmboot-hil"]
-        SIM["Simulator<br/>physics + sensors"]
-        MOCK["Mock MCU<br/>firmware twin"]
-        DASH["Mission dashboard"]
-    end
-    subgraph FW["uav-warm-boot-recovery"]
-        MCU["STM32F446RE firmware"]
-    end
-    SIM -- "sensor frames, 200 Hz" --> MOCK
-    MOCK -- "control frames" --> SIM
-    SIM -. "USART1, 921600 baud" .-> MCU
-    MCU -.-> SIM
-    SIM -- "WebSocket telemetry" --> DASH
-    DASH -- "fault injection" --> SIM
+    SIM["6-DOF simulator"] -->|"Sensor frames at 200 Hz"| CTRL{"Controller mode"}
+    CTRL --> MCU["STM32F446RE over USART1"]
+    CTRL --> MOCK["Mock MCU in Python"]
+    MCU -->|"Actuator frames"| SIM
+    MOCK -->|"Simulated control"| SIM
+    SIM -->|"WebSocket telemetry"| DASH["Mission dashboard"]
+    DASH -->|"Fault requests"| SIM
 ```
 
-Solid lines work today. Dotted lines are the real-hardware loop, which is waiting on the firmware's control frame.
+The simulator generates sensor readings and records ground-truth attitude. In hardware mode, the STM32 receives v1 frames over USART1 with DMA, integrates gyro rates, and returns motor commands that drive the simulated plant. The dashboard shows telemetry live in both modes.
 
-## Current status
+## Implementation status
 
-As of 4 December 2026.
-
-| Piece | State |
+| Capability | Status |
 | --- | --- |
-| Simulator, mock MCU, dashboard | Working end to end against the software twin |
-| Sensor wire protocol (v1) | Defined in the firmware README; implemented byte-exact in the simulator |
-| Firmware HIL link | Working on the bench: decodes v1 sensor frames at 200 Hz, gyro attitude estimate, late frames tolerated, detailed RX diagnostics |
-| Real-hardware closed loop | Working (baseline): firmware built with `HIL_LINK_CONTROL=1` (default since `b8cfa1f`) sends actuator frames whose motor commands fly the simulator; the dashboard shows it live |
-| Firmware estimator | Gyro-only with Phoenix's fixed bias, seeded level/north at stream start. No bias estimation or accel/mag correction yet |
-| Warm recovery (application level) | Implemented in firmware `a8f068a`, verified in Phoenix only against its Python port (`fw_emulator.py`), not yet on hardware. Two CRC-checked checkpoint slots in retained SRAM; after a **software reset** in a quiet hover it restores WARM_FULL, otherwise it reports `controlling=0`. Boot epoch in every reply. Test-only fault commands (soft reset, torn write, cold reset) with `HIL_FAULT_INJECTION=1` |
-| Watchdogs, WARM_PARTIAL, bootloader warm entry | Not yet (watchdogs disabled; bootloader only validates and jumps) |
+| Simulator and dashboard | 6-DOF physics, software controller, live telemetry, and fault controls work end to end. |
+| Hardware closed loop | Bench baseline works with `HIL_LINK_CONTROL=1`, the default since firmware commit `b8cfa1f`. The receiver tolerates late frames and exposes RX diagnostics. |
+| Attitude estimator | Gyro-only integration using Phoenix's fixed bias, seeded level and north at stream start. Bias estimation and accel/mag correction are pending. |
+| Application warm recovery | Firmware commit `a8f068a` implements two CRC-checked slots in retained SRAM and a boot epoch in every reply. The Python port exercises `WARM_FULL` after a software reset in quiet hover. When the restore is declined, the application reports `controlling=0`. Hardware validation is pending. |
+| Fault injection | Test builds with `HIL_FAULT_INJECTION=1` expose software reset, torn-write, and cold-reset commands. |
+| Watchdog and bootloader recovery | IWDG and WWDG are disabled. `WARM_PARTIAL` and dedicated bootloader warm entry are pending. The current bootloader validates the application and jumps to it. |
 
 ## Quick start
 
-**Simulator and dashboard** (Windows PowerShell, Python 3.11+, Node 18+), each in its own window:
+### Run the simulator and dashboard
+
+Use Python 3.11+ and Node.js 18+. From the repository root, run each block in its own PowerShell window.
 
 ```powershell
 cd uav-warmboot-hil/sim-engine
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python server.py
 ```
 
@@ -61,44 +52,45 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 and use the fault buttons to reset the flight controller mid-flight.
+Open [localhost:5173](http://localhost:5173) to watch the flight and trigger supported faults.
 
-**Firmware:** import `uav-warm-boot-recovery/flight-app/` into STM32CubeIDE, build Debug and flash the NUCLEO-F446RE. Wiring and bench tests are in the firmware README.
+### Put the STM32 in the loop
 
-**Real board in the loop** (USB-UART adapter on USART1, here COM4):
+Import `uav-warm-boot-recovery/flight-app/` into STM32CubeIDE, build Debug, and flash the NUCLEO-F446RE. Wire the USB–UART adapter to USART1 using the [firmware setup instructions](uav-warm-boot-recovery/README.md). Replace `COM4` with your adapter's port and start the simulator from a fresh PowerShell window.
 
 ```powershell
 cd uav-warmboot-hil/sim-engine
-$env:HIL_PORT="COM4"; python server.py   # the STM32 flies the plant; dashboard as above
-python test_hil_tx.py                    # hardware-free tests, incl. a Python port of the firmware loop
+$env:HIL_PORT = "COM4"
+python server.py
 ```
 
-Details, fault buttons and expected reactions: [uav-warmboot-hil/README.md](uav-warmboot-hil/README.md#3-closed-loop-with-the-real-stm32-default-with-hil_port).
+For sensor-only bring-up, set `$env:HIL_MODE = "sensor"` before starting the server. Run `python test_hil_tx.py` from `sim-engine` for the hardware-free protocol and firmware-port tests. See the [HIL walkthrough](uav-warmboot-hil/README.md#3-closed-loop-with-the-real-stm32-default-with-hil_port) for fault controls and expected responses.
 
-## Development workflow
+## Recovery evaluation
 
-1. **Design and tune against the mock MCU.** `uav-warmboot-hil/sim-engine/mock_mcu.py` mirrors the firmware's planned estimator, checkpoints and recovery rule. All tunables are in `sim-engine/config.py`.
-2. **Agree the wire format in the firmware README.** It is the source of truth. On the simulator side, only `sim-engine/hil_bridge.py` changes when it does.
-3. **Implement it in the firmware**, bench-check the link with `hil_bridge.py`, and test offline with `sim-engine/logs/sensor_reference_log.csv` (sensor readings plus exact ground truth).
-4. **Close the loop:** `$env:HIL_PORT="COM4"; python server.py` flies the simulator through the real board instead of the mock (`$env:HIL_MODE="sensor"` for sensor-only bring-up).
-5. **Measure:** compare cold, warm-full and warm-partial recoveries from the dashboard metrics and the flight CSVs, then replace the mock's placeholder timings with DWT-measured ones.
+The next hardware milestone is to exercise software-reset and torn-write cases on the STM32. Watchdog trials will measure **detection latency** from fault injection to reset separately from **recovery latency** from reset release to the first valid control output. Planned measurements pair DWT cycle counts and GPIO scope traces with simulator ground truth and flight CSVs.
 
-Open questions between the two halves (fault trigger and ids, the common calibration baseline, warm-recovery seeding) are tracked in [uav-warmboot-hil/README.md](uav-warmboot-hil/README.md#firmware-reconciliation).
+The comparison will cover cold boot, blind checkpoint restore, sensor-based attitude reinitialization with retained bias, and state-checked recovery. Sweeps over reset duration and rotation rate will track attitude error, false accepts, false rejects, and fallback rate.
 
-## Syncing the firmware
+## Repository guide
 
-`uav-warm-boot-recovery/` is a plain copy of the firmware without its git history. Recent syncs arrive as PRs on the `update-uav-warm-boot-recovery` branch (latest: `a8f068a`, from warmboot-fc). Firmware work can happen directly in this repo. To bring in new upstream commits, from a separate clone of the upstream repo:
+| Component | Contents |
+| --- | --- |
+| [`uav-warmboot-hil/`](uav-warmboot-hil/README.md) | Python simulator, serial bridge, firmware port, and TypeScript mission dashboard |
+| [`uav-warm-boot-recovery/`](uav-warm-boot-recovery/README.md) | STM32CubeIDE C firmware and the authoritative v1 wire protocol |
+
+Tune simulator parameters in `sim-engine/config.py`. Coordinate wire-format changes through the firmware README and `sim-engine/hil_bridge.py`. Use `sim-engine/logs/sensor_reference_log.csv` to compare sensor readings against ground truth offline. Fault IDs, calibration, and recovery seeding are tracked under [firmware reconciliation](uav-warmboot-hil/README.md#firmware-reconciliation).
+
+Both sides use NED for the world frame and FRD for the body frame. Quaternions are ordered `[w, x, y, z]` and rotate body coordinates into NED. Angular rates are in rad/s, accelerometer readings represent specific force, and magnetometer readings are in µT. Simulator contributor guidance lives in [`uav-warmboot-hil/CLAUDE.md`](uav-warmboot-hil/CLAUDE.md).
+
+### Syncing upstream firmware
+
+The firmware directory is a snapshot of `warmboot-fc`. Firmware sync PRs use `update-uav-warm-boot-recovery`. To import an upstream revision, start from a clean Phoenix working tree and run the following from its root. Replace the example path with your upstream checkout.
 
 ```powershell
-git -C <upstream-clone> pull
-git -C <upstream-clone> archive HEAD | tar -x -C uav-warm-boot-recovery
-git status uav-warm-boot-recovery     # review, then commit noting the upstream commit hash
+git -C ../warmboot-fc pull
+git -C ../warmboot-fc archive HEAD | tar -x -C uav-warm-boot-recovery
+git status --short -- uav-warm-boot-recovery
 ```
 
-This overwrites changed files but doesn't delete files removed upstream; check `git status` for those. Edits made here must be sent upstream by hand if the teammate's repo should get them.
-
-## Repo conventions
-
-- World frame NED, body frame FRD (x forward, y right, z down) on both sides of the link.
-- Quaternion `[w, x, y, z]` rotating body to NED; rates in rad/s; accelerometer as specific force; magnetometer in µT.
-- `uav-warmboot-hil/CLAUDE.md` holds the simulator's architecture rules for contributors and coding agents.
+Check upstream for deleted files and review local edits before committing the sync. Record the upstream commit hash in the sync commit and send Phoenix-side edits upstream separately.
