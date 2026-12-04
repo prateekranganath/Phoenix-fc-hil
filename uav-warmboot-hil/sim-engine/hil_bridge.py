@@ -200,6 +200,7 @@ class HilBridge:
     def __init__(self, device):
         self.device, self.parser, self._seq = device, FrameParser(), 0
         self.tx_ok, self.tx_errors, self.tx_corrupt, self.last_error = 0, 0, 0, ""
+        self.rx_bytes = 0                # every byte read back, valid or not: 0 means the board is silent
         self._resync = False
 
     def restart_stream(self):
@@ -255,7 +256,9 @@ class HilBridge:
         """Let the device run up to sim time `t`, return newly received ActuatorFrames.
         Other frame types are ignored (e.g. our own sensor frames echoed by the loopback firmware)."""
         self.device.tick(t)
-        return [f for f in self.parser.feed(self.device.read()) if isinstance(f, ActuatorFrame)]
+        data = self.device.read()
+        self.rx_bytes += len(data)
+        return [f for f in self.parser.feed(data) if isinstance(f, ActuatorFrame)]
 
 
 if __name__ == "__main__":

@@ -301,7 +301,7 @@ def test_hil_reset_button():
         i = _fly(second, 0, 1200)
         s = second.snap
         assert emu.rejected > 0 and not second.ever_controlled and s["ground"]["contact"] == "crashed"
-        assert "has not taken control" in s["notice"]
+        assert s["notice"].startswith("No reply from the STM32")   # b8cfa1f locked out = silent
         second.command({"cmd": "reset"})           # the new dashboard button
         i = _fly(second, i, 40)                    # inside the pause: stream stopped, notice tells you to press RESET
         assert second.pause_steps > 0 and "press its RESET" in second.snap["notice"]

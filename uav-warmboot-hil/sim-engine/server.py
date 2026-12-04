@@ -106,6 +106,7 @@ class Sim:
         self.est_quat, self.boot_path = np.array([1.0, 0, 0, 0]), BootPath.NONE
         self.last_frame_t, self.ctrl_active = float("-inf"), self.mode == "mock"   # -inf: offline until a reply
         self.pilot = TruthPilot() if self.mode == "hil_sensor" else None
+        self.rx_bytes_at_start = self.bridge.rx_bytes  # "silent board" = no byte back since this flight started
         if self.log:
             self.log.close()
         LOG_DIR.mkdir(exist_ok=True)
@@ -231,8 +232,17 @@ class Sim:
 
         self.check_fw_fault(p.t)
         if self.tx and not self.ever_controlled and p.t >= C.HIL_NO_CONTROL_WARN_S and not self.notice:
-            self.notice = ("The STM32 has not taken control of this flight (no controlling reply). Most likely it saw "
-                           "an earlier stream: press Reset Simulation, then press the board's RESET during the pause.")
+            if self.bridge.rx_bytes == self.rx_bytes_at_start:
+                # b8cfa1f replies only while controlling, so a locked-out board looks exactly like a dead one
+                self.notice = ("No reply from the STM32: not one byte back since this flight started, so nothing "
+                               "flies the drone. Either its firmware predates a8f068a and saw an earlier stream "
+                               "(it stays silent until it controls): press Reset Simulation, then the board's RESET "
+                               "during the pause, or flash a8f068a. Or the board isn't running: check its power / "
+                               "ST-Link USB, that the flight-app is flashed, and the USART1 TX -> adapter RX wire.")
+            else:
+                self.notice = ("The STM32 replies but has not taken control of this flight (no controlling reply). "
+                               "Most likely it saw an earlier stream: press Reset Simulation, then press the board's "
+                               "RESET during the pause.")
             print(f"[sim] {self.notice}", flush=True)
         tilt = tilt_deg(p.q)
         self.metrics.update(p.t, tilt, after_fault, active_after_fault, -p.pos[2], drift)
