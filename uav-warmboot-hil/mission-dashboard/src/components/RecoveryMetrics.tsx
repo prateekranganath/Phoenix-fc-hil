@@ -27,15 +27,20 @@ export function RecoveryMetrics({ t }: { t: Telemetry | null }) {
     ["Attitude Drift", `${m.drift_deg.toFixed(1)}°`],
     ["Altitude", `${t.altitude_m.toFixed(1)} m`],
     ["Altitude Drop", `${m.max_altitude_drop_m.toFixed(1)} m`],
+    ["Outcome", t.ground.contact === "crashed" ? `CRASHED (${t.ground.impact_speed_mps?.toFixed(1)} m/s)`
+      : t.ground.contact === "landed" ? "Landed" : "Airborne"],
   ];
   return (
     <section className="panel">
       <h2>Recovery</h2>
       <div className="badge" style={{ background: badge.color }}>{badge.label}</div>
-      <div className="mcu-state">MCU: {mcuState}</div>
+      <div className="mcu-state">
+        {t.mode === "mock" ? "MCU" : "STM32"}: {mcuState}
+        {t.mode !== "mock" && t.mcu.boot_epoch != null ? ` · boot #${t.mcu.boot_epoch}` : ""}
+      </div>
       <dl>
         {rows.map(([k, v]) => (
-          <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
+          <div key={k}><dt>{k}</dt><dd className={k === "Outcome" && t.ground.contact === "crashed" ? "bad" : undefined}>{v}</dd></div>
         ))}
       </dl>
     </section>

@@ -33,15 +33,17 @@ Solid lines work today. Dotted lines are the real-hardware loop, which is waitin
 
 ## Current status
 
-As of November 2026.
+As of 4 December 2026.
 
 | Piece | State |
 | --- | --- |
 | Simulator, mock MCU, dashboard | Working end to end against the software twin |
 | Sensor wire protocol (v1) | Defined in the firmware README; implemented byte-exact in the simulator |
-| Firmware | UART bring-up done: boot prints, FreeRTOS heartbeat, USART1 DMA loopback at 921600 baud |
-| Firmware control loop, checkpoints, warm recovery | Planned (designed in the firmware README, modelled in the mock MCU) |
-| Real-hardware closed loop | Not yet; the simulator's link can be bench-checked against the loopback firmware |
+| Firmware HIL link | Working on the bench: decodes v1 sensor frames at 200 Hz, gyro attitude estimate, late frames tolerated, detailed RX diagnostics |
+| Real-hardware closed loop | Working (baseline): firmware built with `HIL_LINK_CONTROL=1` (default since `b8cfa1f`) sends actuator frames whose motor commands fly the simulator; the dashboard shows it live |
+| Firmware estimator | Gyro-only with Phoenix's fixed bias, seeded level/north at stream start. No bias estimation or accel/mag correction yet |
+| Warm recovery (application level) | Implemented in firmware `a8f068a`, verified in Phoenix only against its Python port (`fw_emulator.py`), not yet on hardware. Two CRC-checked checkpoint slots in retained SRAM; after a **software reset** in a quiet hover it restores WARM_FULL, otherwise it reports `controlling=0`. Boot epoch in every reply. Test-only fault commands (soft reset, torn write, cold reset) with `HIL_FAULT_INJECTION=1` |
+| Watchdogs, WARM_PARTIAL, bootloader warm entry | Not yet (watchdogs disabled; bootloader only validates and jumps) |
 
 ## Quick start
 
@@ -63,26 +65,29 @@ Open http://localhost:5173 and use the fault buttons to reset the flight control
 
 **Firmware:** import `uav-warm-boot-recovery/flight-app/` into STM32CubeIDE, build Debug and flash the NUCLEO-F446RE. Wiring and bench tests are in the firmware README.
 
-**Link check** with the board connected over a USB-UART adapter:
+**Real board in the loop** (USB-UART adapter on USART1, here COM4):
 
 ```powershell
 cd uav-warmboot-hil/sim-engine
-python hil_bridge.py COM5
+$env:HIL_PORT="COM4"; python server.py   # the STM32 flies the plant; dashboard as above
+python test_hil_tx.py                    # hardware-free tests, incl. a Python port of the firmware loop
 ```
+
+Details, fault buttons and expected reactions: [uav-warmboot-hil/README.md](uav-warmboot-hil/README.md#3-closed-loop-with-the-real-stm32-default-with-hil_port).
 
 ## Development workflow
 
 1. **Design and tune against the mock MCU.** `uav-warmboot-hil/sim-engine/mock_mcu.py` mirrors the firmware's planned estimator, checkpoints and recovery rule. All tunables are in `sim-engine/config.py`.
 2. **Agree the wire format in the firmware README.** It is the source of truth. On the simulator side, only `sim-engine/hil_bridge.py` changes when it does.
 3. **Implement it in the firmware**, bench-check the link with `hil_bridge.py`, and test offline with `sim-engine/logs/sensor_reference_log.csv` (sensor readings plus exact ground truth).
-4. **Close the loop:** `$env:HIL_PORT="COM5"; python server.py` flies the simulator through the real board instead of the mock.
+4. **Close the loop:** `$env:HIL_PORT="COM4"; python server.py` flies the simulator through the real board instead of the mock (`$env:HIL_MODE="sensor"` for sensor-only bring-up).
 5. **Measure:** compare cold, warm-full and warm-partial recoveries from the dashboard metrics and the flight CSVs, then replace the mock's placeholder timings with DWT-measured ones.
 
-Open questions between the two halves (control-frame fields, fault trigger, a length-field mismatch in protocol v1) are tracked in [uav-warmboot-hil/README.md](uav-warmboot-hil/README.md#firmware-reconciliation).
+Open questions between the two halves (fault trigger and ids, the common calibration baseline, warm-recovery seeding) are tracked in [uav-warmboot-hil/README.md](uav-warmboot-hil/README.md#firmware-reconciliation).
 
 ## Syncing the firmware
 
-`uav-warm-boot-recovery/` is a plain copy of [Sumed-Sreedhar/uav-warm-boot-recovery](https://github.com/Sumed-Sreedhar/uav-warm-boot-recovery) at commit `9ee6b3c`, without its git history. Firmware work can happen directly in this repo. To bring in new upstream commits, from a separate clone of the upstream repo:
+`uav-warm-boot-recovery/` is a plain copy of the firmware without its git history. Recent syncs arrive as PRs on the `update-uav-warm-boot-recovery` branch (latest: `a8f068a`, from warmboot-fc). Firmware work can happen directly in this repo. To bring in new upstream commits, from a separate clone of the upstream repo:
 
 ```powershell
 git -C <upstream-clone> pull

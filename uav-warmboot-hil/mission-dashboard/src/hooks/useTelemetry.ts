@@ -47,5 +47,9 @@ export function useTelemetry() {
     ws.current?.send(JSON.stringify({ cmd, outage_ms }));
   }, []);
 
-  return { latest, history, connected, sendFault };
+  const sendReset = useCallback(() => {
+    ws.current?.send(JSON.stringify({ cmd: "reset" }));
+  }, []);
+
+  return { latest, history, connected, sendFault, sendReset };
 }

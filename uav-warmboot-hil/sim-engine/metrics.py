@@ -20,7 +20,7 @@ class RecoveryMetrics:
         self.reset()
 
     def reset(self):
-        self.t0 = None
+        self.t0, self.active = None, False
         self.downtime = self.ttc = self.settling = None
         self.max_tilt = self.drift = self.max_drop = 0.0
         self.alt0 = None
