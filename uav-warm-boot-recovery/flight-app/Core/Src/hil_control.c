@@ -53,8 +53,8 @@ void HilActuator_Encode(const HilActuator *actuator,
     HilWire_WriteFloat(&decoded[8U + 4U * i], actuator->motors[i]);
     HilWire_WriteFloat(&decoded[24U + 4U * i], actuator->q_body_to_ned[i]);
   }
-  decoded[40] = 0U; /* Phoenix BootPath.NONE in the no-reset baseline. */
-  decoded[41] = 1U; /* ctrl_active, bit 0 */
+  decoded[40] = actuator->boot_path;
+  decoded[41] = actuator->flags;
   HilWire_WriteU32(&decoded[ACTUATOR_CRC_OFFSET], Hil_Crc32(decoded, ACTUATOR_CRC_OFFSET));
   HilWire_EncodeShortCobs(decoded, sizeof(decoded), wire);
 }

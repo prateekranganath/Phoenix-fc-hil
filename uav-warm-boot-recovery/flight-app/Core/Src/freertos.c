@@ -29,6 +29,9 @@
 #include "hil_link.h"
 #if !HIL_LINK_LOOPBACK
 #include "attitude_estimator.h"
+#if HIL_LINK_CONTROL
+#include "checkpoint.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -101,12 +104,19 @@ static const osThreadAttr_t hil_link_attributes = {
 #if !HIL_LINK_LOOPBACK
 static const osThreadAttr_t attitude_task_attributes = {
   .name = "attitude",
-  .stack_size = 1024U,
+  .stack_size = 1536U,
   .priority = osPriorityNormal,
 };
 
 /* Written by the estimator task and inspected over SWD during HIL tests. */
 static volatile AttitudeTaskDebug attitude_debug;
+#if HIL_LINK_CONTROL
+static volatile RetainedState retained __attribute__((section(".noinit.checkpoint")));
+static uint8_t boot_epoch, boot_path;
+static int restore_slot = -1;
+static uint32_t restore_sequence;
+static const char *seed_reason = "waiting";
+#endif
 static HilSensorSample console_sample;
 static const osThreadAttr_t console_attributes = {
   .name = "console", .stack_size = 3072U, .priority = osPriorityBelowNormal,
@@ -336,6 +346,15 @@ static void ConsoleTask(void *argument)
 
     if (!quiet || !quiet_reported || attitude.status != previous_status)
     {
+#if HIL_LINK_CONTROL
+      length = snprintf(line, sizeof(line),
+          "recovery csr=%08lx epoch=%u path=%u reason=%s slot=%d saved_seq=%lu segments=%lu skipped=%lu (+%lu)\r\n",
+          (unsigned long)hil_reset_flags, boot_epoch, boot_path, seed_reason, restore_slot,
+          (unsigned long)restore_sequence, (unsigned long)attitude.segments_started,
+          (unsigned long)attitude.samples_skipped,
+          (unsigned long)(attitude.samples_skipped - previous_skipped));
+      print_console_line(line, length, sizeof(line));
+#endif
       const char *state = states[attitude.status];
       if (interval.parsed != 0U)
       {
@@ -412,6 +431,19 @@ static void AttitudeTask(void *argument)
   static const float gyro_bias_rad_s[3] = {0.020f, -0.015f, 0.010f};
   HilController controller = {0};
   bool control_seeded = false;
+  bool power_reset = (hil_reset_flags & (RCC_CSR_PORRSTF | RCC_CSR_BORRSTF)) != 0;
+  boot_epoch = Checkpoint_NextEpoch(&retained, power_reset);
+  boot_path = RECOVERY_COLD;
+  Checkpoint saved = {0};
+  if (!power_reset && (hil_reset_flags & RCC_CSR_SFTRSTF))
+    restore_slot = Checkpoint_Newest(&retained, &saved);
+  bool restore_pending = restore_slot >= 0;
+  if (!restore_pending)
+    Checkpoint_Clear(&retained);
+  restore_sequence = saved.sequence;
+  unsigned next_slot = restore_pending ? (unsigned)(restore_slot ^ 1) : 0;
+  uint32_t generation = saved.generation;
+  unsigned quiet_samples = 0;
 #else
   static const float gyro_bias_rad_s[3] = {0.0f, 0.0f, 0.0f};
 #endif
@@ -460,6 +492,20 @@ static void AttitudeTask(void *argument)
 
     /* Unsigned subtraction handles wrap from UINT32_MAX to zero. */
     uint32_t seq_delta = sample.sample_seq - attitude_debug.source_sample_seq;
+#if HIL_LINK_CONTROL
+    /* A fresh Phoenix launch starts at zero. Only re-seed inside its known start window. */
+    if (have_usable_sample && sample.sample_seq < 5 && sample.sample_time_us <= 25000 &&
+        attitude_debug.source_sample_time_us > sample.sample_time_us &&
+        attitude_debug.source_sample_time_us - sample.sample_time_us > ATTITUDE_MAX_SENSOR_GAP_US &&
+        sample.sample_seq < attitude_debug.source_sample_seq)
+    {
+      Checkpoint_Clear(&retained);
+      have_usable_sample = false;
+      attitude_debug.status = ATTITUDE_WAITING_FOR_SAMPLE;
+      boot_path = RECOVERY_COLD;
+      seed_reason = "stream_restart";
+    }
+#endif
     if (have_usable_sample && (seq_delta == 0U || seq_delta >= 0x80000000U ||
                               sample.sample_time_us <= attitude_debug.source_sample_time_us))
     {
@@ -481,7 +527,34 @@ static void AttitudeTask(void *argument)
 
     if (result == ATTITUDE_ESTIMATOR_DISCONTINUITY || result == ATTITUDE_ESTIMATOR_NEEDS_INIT)
     {
-      if (!AttitudeEstimator_Init(&estimator, initial_q, gyro_bias_rad_s,
+      const float *seed = initial_q;
+      const float *bias = gyro_bias_rad_s;
+#if HIL_LINK_CONTROL
+      bool fresh_start = !have_usable_sample && sample.sample_seq < 5 &&
+                         sample.sample_time_us <= 25000;
+      bool warm = !fresh_start && restore_pending && Checkpoint_CanResume(&saved, &sample);
+      restore_pending = false;
+      control_seeded = warm || fresh_start;
+      controller = (HilController){0};
+      quiet_samples = 0;
+      if (warm)
+      {
+        seed = saved.q;
+        bias = saved.bias;
+        boot_path = RECOVERY_FULL;
+        seed_reason = "warm_full";
+      }
+      else
+      {
+        Checkpoint_Clear(&retained);
+        boot_path = RECOVERY_COLD;
+        if (!fresh_start)
+          seed_reason = "no_trusted_reference";
+        else if (attitude_debug.segments_started == 0)
+          seed_reason = "phoenix_start";
+      }
+#endif
+      if (!AttitudeEstimator_Init(&estimator, seed, bias,
                                   ATTITUDE_MAX_SENSOR_GAP_US))
       {
         Error_Handler();
@@ -498,13 +571,6 @@ static void AttitudeTask(void *argument)
 
     if (result == ATTITUDE_ESTIMATOR_PRIMED)
     {
-#if HIL_LINK_CONTROL
-      /* Accept the known attitude only near simulator time zero. A mid-run
-       * reset or a discontinuity cannot establish a new absolute reference.
-       */
-      control_seeded = !have_usable_sample && sample.sample_time_us <= 25000U &&
-                       sample.sample_seq < 5U;
-#endif
       ++attitude_debug.segments_started;
     }
     else if (result == ATTITUDE_ESTIMATOR_UPDATED)
@@ -526,21 +592,48 @@ static void AttitudeTask(void *argument)
       attitude_debug.samples_skipped += seq_delta - 1U;
     }
 #if HIL_LINK_CONTROL
-    if (control_seeded && result == ATTITUDE_ESTIMATOR_UPDATED)
+    HilActuator actuator = {.source_sample_seq = sample.sample_seq, .boot_path = boot_path,
+                            .flags = (uint8_t)(boot_epoch << 1)};
+    memcpy(actuator.q_body_to_ned, estimator.q_body_to_ned, sizeof(actuator.q_body_to_ned));
+    if (control_seeded && (result == ATTITUDE_ESTIMATOR_UPDATED || boot_path == RECOVERY_FULL))
     {
-      HilActuator actuator = {.source_sample_seq = sample.sample_seq};
       float rate_rad_s[3];
       for (size_t i = 0U; i < 3U; ++i)
       {
-        rate_rad_s[i] = sample.gyro_rad_s[i] - gyro_bias_rad_s[i];
+        rate_rad_s[i] = sample.gyro_rad_s[i] - estimator.gyro_bias_rad_s[i];
       }
-      float dt_s = (float)(sample.sample_time_us - attitude_debug.source_sample_time_us) *
+      float dt_s = result == ATTITUDE_ESTIMATOR_PRIMED ? 0.0f : (float)(sample.sample_time_us - attitude_debug.source_sample_time_us) *
                    1.0e-6f;
-      memcpy(actuator.q_body_to_ned, estimator.q_body_to_ned, sizeof(actuator.q_body_to_ned));
+      actuator.flags |= 1U;
       HilController_Update(&controller, actuator.q_body_to_ned, rate_rad_s, dt_s,
                            actuator.motors);
-      HilLink_PublishActuator(&actuator);
+      if (seq_delta != 1 || result == ATTITUDE_ESTIMATOR_PRIMED)
+        quiet_samples = 0;
+      if (!Checkpoint_Quiet(sample.gyro_rad_s, estimator.gyro_bias_rad_s))
+        quiet_samples = 0;
+      else if (quiet_samples < RECOVERY_QUIET_SAMPLES)
+        ++quiet_samples;
+
+      Checkpoint record = {.version = 1, .generation = ++generation, .sequence = sample.sample_seq,
+                           .time_us = sample.sample_time_us, .quiet_samples = quiet_samples};
+      memcpy(record.q, estimator.q_body_to_ned, sizeof(record.q));
+      memcpy(record.bias, estimator.gyro_bias_rad_s, sizeof(record.bias));
+      memcpy(record.integral, controller.rate_integral, sizeof(record.integral));
+      bool tear = false;
+#if HIL_FAULT_INJECTION
+      HilSensorResult fault = HilLink_TakeFault();
+      tear = fault == HIL_TEST_TORN;
+#endif
+      Checkpoint_Write(&retained.slots[next_slot], &record, tear);
+      next_slot ^= 1U;
+#if HIL_FAULT_INJECTION
+      if (fault == HIL_TEST_COLD)
+        Checkpoint_Clear(&retained);
+      if (fault != HIL_SENSOR_INCOMPLETE)
+        NVIC_SystemReset();
+#endif
     }
+    HilLink_PublishActuator(&actuator);
 #endif
     console_sample = sample;
     for (size_t i = 0U; i < 4U; ++i)

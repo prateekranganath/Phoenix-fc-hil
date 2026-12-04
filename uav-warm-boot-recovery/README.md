@@ -113,3 +113,37 @@ picocom -b 921600 /dev/ttyUSB0  # External adapter
 Open both ports before pressing **RESET**. Expect `flight-app boot` on ST-LINK, `USART1 hello test` on the external adapter, and one full LD2 blink cycle per second. In the external adapter terminal, type `hello` with local echo off and expect it back once. Exit Picocom with **Ctrl+A**, then **Ctrl+X**.
 
 For a DMA wrap test, send a known burst of at least **513 bytes**, then a multi-kilobyte sequence while reading the echo concurrently. Compare the returned length and contents byte for byte. [`hil_link.c`](flight-app/Core/Src/hil_link.c) uses a 512-byte circular RX DMA buffer and a separate normal-mode TX DMA buffer. The loopback reports any detected UART/DMA error or receive overrun on USART2 and stops until reset.
+
+### Application-level warm recovery (Phoenix hover experiment)
+
+The recovery build retains two versioned CRC-32 checkpoints in the reserved SRAM.
+After a software reset it checks the newest committed record and the first live
+sample. A full restore requires a finite unit-length quaternion (1% tolerance),
+finite bias within 0.1 rad/s per axis, ten consecutive quiet samples before reset
+and a quiet first sample afterwards (bias-corrected rate magnitude below 0.2 rad/s).
+At 200 Hz the source sequence and clock must advance consistently (100 µs tolerance)
+within 250 ms. Keep the **same Phoenix run** alive and verify the hover against
+simulator truth. HIL v1 has no run ID and cannot prove continuity across two
+overlapping runs. The experiment uses the configured Phoenix gyro bias. Control
+restarts with zero rate integral and zero integration time on the first warm reply.
+
+Cold starts within the original five-sample Phoenix start window retain the level,
+north-facing seed. Later cold starts and failed restores send inactive type 2
+replies. Phoenix must apply motors only when flags bit 0 is set. Bits 1–7 carry the
+boot epoch modulo 128. Path 1 means COLD, 2 means WARM_FULL. USART2 reports raw
+RCC flags, the selected checkpoint slot and source sequence, and the decision.
+Power resets and pin-only resets start cold. No watchdog is enabled for this trial.
+
+For the matched software-reset and torn-write trials only, add
+`HIL_FAULT_INJECTION=1` to the flight-app configuration and rebuild. On an active
+stream send one CRC-valid v1 type 3 frame with payload `<BH>` (fault ID, zero delay).
+ID 5 resets after the next active checkpoint, ID 4 clears the records at the
+same point and resets, and ID 3 resets before publishing the next commit marker.
+The default build rejects these commands. Use the same test binary for all three.
+
+Keep the original flashed baseline until the 60 s two-laptop capture is recorded.
+For every reset trial capture NRST, USART1 RX and TX together. Verify that NRST
+provides the reset-release edge on the chosen setup. Match the first complete
+active reply from the new boot to an RX frame sent after that edge. Report the
+elapsed time, peak tilt and altitude loss over a fixed observation window.
+Record an inhibited cold run with its window length and no recovery time.

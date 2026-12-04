@@ -47,6 +47,20 @@ static volatile struct
 
 #if !HIL_LINK_LOOPBACK
 static HilRxCounts rx_counts;
+#if HIL_FAULT_INJECTION && HIL_LINK_CONTROL
+static HilSensorResult pending_fault;
+static uint32_t fault_tick;
+static volatile uint32_t fault_commands;
+HilSensorResult HilLink_TakeFault(void)
+{
+  taskENTER_CRITICAL();
+  HilSensorResult fault = osKernelGetTickCount() - fault_tick <= pdMS_TO_TICKS(25) ?
+                          pending_fault : HIL_SENSOR_INCOMPLETE;
+  pending_fault = HIL_SENSOR_INCOMPLETE;
+  taskEXIT_CRITICAL();
+  return fault;
+}
+#endif
 
 HilRxCounts HilLink_GetRxCounts(void)
 {
@@ -308,8 +322,20 @@ static const char *run_link(void)
     HilSensorSample sample;
     for (uint32_t index = 0U; index < available; ++index)
     {
-      switch (HilSensor_PushByteWithStatus(&parser, rx_staging[index], &sample))
+      HilSensorResult decoded = HilSensor_PushByteWithStatus(&parser, rx_staging[index], &sample);
+      switch (decoded)
       {
+#if HIL_FAULT_INJECTION
+      case HIL_TEST_TORN:
+      case HIL_TEST_COLD:
+      case HIL_TEST_RESET:
+#if HIL_LINK_CONTROL
+        pending_fault = decoded;
+        fault_tick = osKernelGetTickCount();
+        ++fault_commands;
+#endif
+        break;
+#endif
       case HIL_SENSOR_VALID:
         taskENTER_CRITICAL();
         if (latest_sensor_valid && !latest_sensor_read)
