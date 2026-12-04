@@ -23,7 +23,10 @@ typedef struct
 {
   uint32_t bytes;
   uint32_t parsed;
-  uint32_t invalid;
+  uint32_t bad_size;
+  uint32_t bad_cobs;
+  uint32_t bad_header;
+  uint32_t bad_crc;
 } HilRxCounts;
 
 HilRxCounts HilLink_GetRxCounts(void);

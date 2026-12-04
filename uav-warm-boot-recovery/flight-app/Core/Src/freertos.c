@@ -79,6 +79,7 @@ typedef enum
 #if !HIL_LINK_LOOPBACK
 #define ATTITUDE_MAX_SENSOR_GAP_US 25000U
 #define ATTITUDE_STALE_MS          25U
+#define CONSOLE_PERIOD_MS          1000U
 #endif
 
 /* USER CODE END PD */
@@ -262,56 +263,141 @@ static void publish_bench_attitude(bool fresh)
 #endif
 
 
+static void print_console_line(const char *line, int length, size_t capacity)
+{
+  if (length <= 0 || (size_t)length >= capacity)
+  {
+    return;
+  }
+  Console_Lock();
+  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)line, (uint16_t)length, 100U);
+  Console_Unlock();
+}
+
+static void print_console_warnings(HilRxCounts rx, uint32_t skipped, uint32_t rejected)
+{
+  char line[160];
+
+  if (rx.bad_size || rx.bad_cobs || rx.bad_header || rx.bad_crc)
+  {
+    int length = snprintf(line, sizeof(line),
+        "USART1 RX drops | frame size=%lu COBS=%lu sensor header=%lu CRC=%lu\r\n",
+        (unsigned long)rx.bad_size, (unsigned long)rx.bad_cobs,
+        (unsigned long)rx.bad_header, (unsigned long)rx.bad_crc);
+    print_console_line(line, length, sizeof(line));
+  }
+  if (skipped || rejected)
+  {
+    int length = snprintf(line, sizeof(line),
+        "Estimator input | skipped=%lu rejected=%lu\r\n",
+        (unsigned long)skipped, (unsigned long)rejected);
+    print_console_line(line, length, sizeof(line));
+  }
+}
+
 /* All formatting and serial I/O run below the link and estimator priorities. */
 static void ConsoleTask(void *argument)
 {
   (void)argument;
   static const char *const states[] = {"waiting", "tracking", "stale", "link lost"};
-  for (;; osDelay(250U))
+  char line[256];
+  int length = snprintf(line, sizeof(line),
+      "USART1 expects HIL v1 at %lu 8N1, no flow control | USART2 console %lu\r\n",
+      (unsigned long)huart1.Init.BaudRate, (unsigned long)huart2.Init.BaudRate);
+  print_console_line(line, length, sizeof(line));
+
+  HilRxCounts previous_rx = {0};
+  uint32_t previous_tick = osKernelGetTickCount();
+  uint32_t previous_skipped = 0U;
+  uint32_t previous_rejected = 0U;
+  AttitudeTaskStatus previous_status = ATTITUDE_WAITING_FOR_SAMPLE;
+  bool quiet_reported = false;
+
+  for (;;)
   {
+    osDelay(pdMS_TO_TICKS(CONSOLE_PERIOD_MS));
     taskENTER_CRITICAL();
     HilSensorSample sample = console_sample;
     AttitudeTaskDebug attitude = attitude_debug;
-    taskEXIT_CRITICAL();
     HilRxCounts rx = HilLink_GetRxCounts();
+    taskEXIT_CRITICAL();
+    uint32_t now = osKernelGetTickCount();
+    uint32_t elapsed = now - previous_tick;
+    HilRxCounts interval = {
+      .bytes = rx.bytes - previous_rx.bytes,
+      .parsed = rx.parsed - previous_rx.parsed,
+      .bad_size = rx.bad_size - previous_rx.bad_size,
+      .bad_cobs = rx.bad_cobs - previous_rx.bad_cobs,
+      .bad_header = rx.bad_header - previous_rx.bad_header,
+      .bad_crc = rx.bad_crc - previous_rx.bad_crc,
+    };
+    bool quiet = interval.bytes == 0U;
 
-    char line[384];
-    int length = snprintf(line, sizeof(line),
-        "RX bytes=%lu parsed=%lu invalid=%lu | %s used=%lu skipped=%lu rejected=%lu",
-        (unsigned long)rx.bytes, (unsigned long)rx.parsed, (unsigned long)rx.invalid,
-        states[attitude.status], (unsigned long)attitude.samples_used,
-        (unsigned long)attitude.samples_skipped, (unsigned long)attitude.samples_rejected);
-    if (length < 0 || (size_t)length >= sizeof(line))
-      continue;
-
-    if (attitude.segments_started != 0U)
+    if (!quiet || !quiet_reported || attitude.status != previous_status)
     {
-      const float *q = attitude.q_body_to_ned;
-      const float to_deg = 57.2957795f;
-      float roll = atan2f(2*(q[0]*q[1]+q[2]*q[3]), 1-2*(q[1]*q[1]+q[2]*q[2]));
-      float sin_pitch = 2*(q[0]*q[2]-q[3]*q[1]);
-      float pitch = asinf(fmaxf(-1, fminf(1, sin_pitch)));
-      float yaw = atan2f(2*(q[0]*q[3]+q[1]*q[2]), 1-2*(q[2]*q[2]+q[3]*q[3]));
-      const float *g = sample.gyro_rad_s, *a = sample.accel_m_s2, *m = sample.mag_uT;
-      /* Print the uint64 timestamp as seconds.microseconds on nano printf. */
-      int extra = snprintf(line + length, sizeof(line) - length,
-          " | seq=%lu t=%lu.%06lus gyro(rad/s)=[%.3g %.3g %.3g]"
-          " accel(m/s2)=[%.3g %.3g %.3g] mag(uT)=[%.3g %.3g %.3g]"
-          " | relative R/P/Y(deg)=[%.1f %.1f %.1f]",
-          (unsigned long)sample.sample_seq, (unsigned long)(sample.sample_time_us / 1000000U),
-          (unsigned long)(sample.sample_time_us % 1000000U), g[0],g[1],g[2],
-          a[0],a[1],a[2], m[0],m[1],m[2], roll*to_deg,pitch*to_deg,yaw*to_deg);
-      if (extra < 0 || (size_t)extra >= sizeof(line) - length)
-        continue;
-      length += extra;
+      const char *state = states[attitude.status];
+      if (interval.parsed != 0U)
+      {
+        bool dropped = interval.bad_size || interval.bad_cobs || interval.bad_header || interval.bad_crc;
+        uint64_t rate = ((uint64_t)interval.parsed * configTICK_RATE_HZ + elapsed / 2U) / elapsed;
+        length = snprintf(line, sizeof(line),
+            "USART1 %s %lu valid/s | valid=%lu used=%lu | %s",
+            dropped ? "DEGRADED" : "OK", (unsigned long)rate,
+            (unsigned long)rx.parsed, (unsigned long)attitude.samples_used, state);
+      }
+      else if (quiet)
+      {
+        length = snprintf(line, sizeof(line), "USART1 %s | estimate %s",
+            rx.parsed == 0U ? "waiting for HIL data" : "no new frames", state);
+      }
+      else
+      {
+        length = snprintf(line, sizeof(line),
+            "USART1 receiving bytes without a valid HIL frame | estimate %s", state);
+      }
+
+      if (length >= 0 && (size_t)length < sizeof(line) && attitude.segments_started != 0U)
+      {
+        const float *q = attitude.q_body_to_ned;
+        const float to_deg = 57.2957795f;
+        float roll = atan2f(2*(q[0]*q[1]+q[2]*q[3]), 1-2*(q[1]*q[1]+q[2]*q[2]));
+        float sin_pitch = 2*(q[0]*q[2]-q[3]*q[1]);
+        float pitch = asinf(fmaxf(-1, fminf(1, sin_pitch)));
+        float yaw = atan2f(2*(q[0]*q[3]+q[1]*q[2]), 1-2*(q[2]*q[2]+q[3]*q[3]));
+        const float *g = sample.gyro_rad_s, *a = sample.accel_m_s2, *m = sample.mag_uT;
+        /* Split the uint64 timestamp for newlib-nano. */
+        int extra = snprintf(line + length, sizeof(line) - (size_t)length,
+            " | seq=%lu t=%lu.%03lus | rel R/P/Y(deg)=%+.1f/%+.1f/%+.1f"
+            " | gyro(rad/s)=[%.2g %.2g %.2g] accel(m/s2)=[%.2g %.2g %.2g]"
+            " mag(uT)=[%.2g %.2g %.2g]",
+            (unsigned long)sample.sample_seq, (unsigned long)(sample.sample_time_us / 1000000U),
+            (unsigned long)(sample.sample_time_us / 1000U % 1000U),
+            roll*to_deg, pitch*to_deg, yaw*to_deg, g[0],g[1],g[2], a[0],a[1],a[2], m[0],m[1],m[2]);
+        if (extra < 0 || (size_t)extra >= sizeof(line) - (size_t)length)
+        {
+          length = -1;
+        }
+        else
+        {
+          length += extra;
+        }
+      }
+      if (length >= 0 && (size_t)length + 2U < sizeof(line))
+      {
+        line[length++] = '\r';
+        line[length++] = '\n';
+        print_console_line(line, length, sizeof(line));
+      }
     }
-    if ((size_t)length + 2U > sizeof(line))
-      continue;
-    line[length++] = '\r';
-    line[length++] = '\n';
-    Console_Lock();
-    (void)HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)length, 100U);
-    Console_Unlock();
+
+    print_console_warnings(interval, attitude.samples_skipped - previous_skipped,
+                           attitude.samples_rejected - previous_rejected);
+    previous_rx = rx;
+    previous_skipped = attitude.samples_skipped;
+    previous_rejected = attitude.samples_rejected;
+    previous_status = attitude.status;
+    previous_tick = now;
+    quiet_reported = quiet;
   }
 }
 
@@ -378,7 +464,10 @@ static void AttitudeTask(void *argument)
 
     AttitudeEstimatorResult result = ATTITUDE_ESTIMATOR_NEEDS_INIT;
     uint32_t elapsed_cycles = 0U;
-    if (attitude_debug.status == ATTITUDE_TRACKING_RELATIVE)
+    /* A receive delay marks the output stale. Sensor time decides whether
+     * propagation can resume from the retained attitude. */
+    if (attitude_debug.status == ATTITUDE_TRACKING_RELATIVE ||
+        attitude_debug.status == ATTITUDE_STALE)
     {
       uint32_t start_cycles = DWT->CYCCNT;
       result = AttitudeEstimator_Update(&estimator, sample.sample_time_us, sample.gyro_rad_s);

@@ -77,6 +77,7 @@ bool HilLink_GetLatestSensor(HilSensorSample *sample)
 static osThreadId_t volatile link_task;
 static volatile bool link_active;
 static volatile uint32_t rx_produced;
+static volatile uint32_t pending_uart_errors;
 
 #if HIL_LINK_BENCH_TELEMETRY
 static HilBenchAttitude pending_attitude;
@@ -164,6 +165,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
     uint32_t error = uart->ErrorCode;
     ++hil_link_debug.uart_error_events;
     hil_link_debug.last_uart_error = error;
+    pending_uart_errors |= error;
     hil_link_debug.parity_errors += (error & HAL_UART_ERROR_PE) != 0U;
     hil_link_debug.noise_errors += (error & HAL_UART_ERROR_NE) != 0U;
     hil_link_debug.framing_errors += (error & HAL_UART_ERROR_FE) != 0U;
@@ -196,6 +198,7 @@ static const char *run_link(void)
   }
   taskENTER_CRITICAL();
   rx_produced = 0U;
+  pending_uart_errors = 0U;
   link_active = true;
   HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_buffer, sizeof(rx_buffer));
   taskEXIT_CRITICAL();
@@ -286,9 +289,9 @@ static const char *run_link(void)
     HilSensorSample sample;
     for (uint32_t index = 0U; index < available; ++index)
     {
-      bool ends_frame = rx_staging[index] == 0U && parser.length != 0U;
-      if (HilSensor_PushByte(&parser, rx_staging[index], &sample))
+      switch (HilSensor_PushByteWithStatus(&parser, rx_staging[index], &sample))
       {
+      case HIL_SENSOR_VALID:
         taskENTER_CRITICAL();
         if (latest_sensor_valid && !latest_sensor_read)
         {
@@ -299,10 +302,21 @@ static const char *run_link(void)
         latest_sensor_valid = true;
         latest_sensor_read = false;
         taskEXIT_CRITICAL();
-      }
-      else if (ends_frame)
-      {
-        ++rx_counts.invalid;
+        break;
+      case HIL_SENSOR_BAD_SIZE:
+        ++rx_counts.bad_size;
+        break;
+      case HIL_SENSOR_BAD_COBS:
+        ++rx_counts.bad_cobs;
+        break;
+      case HIL_SENSOR_BAD_HEADER:
+        ++rx_counts.bad_header;
+        break;
+      case HIL_SENSOR_BAD_CRC:
+        ++rx_counts.bad_crc;
+        break;
+      case HIL_SENSOR_INCOMPLETE:
+        break;
       }
     }
 #endif
@@ -326,20 +340,41 @@ static HAL_StatusTypeDef stop_link(void)
   return HAL_UART_Abort(&huart1);
 }
 
-static void report_error(const char *error, bool retry)
+static void write_console(const char *text)
+{
+  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)text, (uint16_t)strlen(text), 100U);
+}
+
+static void report_error(const char *error, uint32_t uart_errors, const char *action)
 {
 #if HIL_LINK_LOOPBACK
-  static const uint8_t prefix[] = "USART1 loopback: ";
+  const char *prefix = "USART1 loopback: ";
 #else
-  static const uint8_t prefix[] = "USART1 HIL: ";
+  const char *prefix = "USART1 HIL: ";
 #endif
-  static const uint8_t retry_text[] = " (restarting)\r\n";
-  static const uint8_t stop_text[] = " (stopped)\r\n";
+  static const struct
+  {
+    uint32_t flag;
+    const char *description;
+  } uart_faults[] = {
+    {HAL_UART_ERROR_FE, " | framing error (check baud, 8N1 and wiring)"},
+    {HAL_UART_ERROR_NE, " | line noise"},
+    {HAL_UART_ERROR_PE, " | parity error"},
+    {HAL_UART_ERROR_ORE, " | UART RX overrun"},
+    {HAL_UART_ERROR_DMA, " | DMA fault"},
+  };
+
   Console_Lock();
-  (void)HAL_UART_Transmit(&huart2, prefix, sizeof(prefix) - 1U, 100U);
-  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)error, (uint16_t)strlen(error), 100U);
-  (void)HAL_UART_Transmit(&huart2, retry ? retry_text : stop_text,
-                          retry ? sizeof(retry_text) - 1U : sizeof(stop_text) - 1U, 100U);
+  write_console(prefix);
+  write_console(error);
+  for (size_t i = 0U; i < sizeof(uart_faults) / sizeof(uart_faults[0]); ++i)
+  {
+    if ((uart_errors & uart_faults[i].flag) != 0U)
+    {
+      write_console(uart_faults[i].description);
+    }
+  }
+  write_console(action);
   Console_Unlock();
 }
 
@@ -360,9 +395,15 @@ void HilLink_Task(void *argument)
     }
     previous_fault = now;
 
-    bool retry = stop_link() == HAL_OK && restarts < MAX_RESTARTS;
+    bool stopped = stop_link() == HAL_OK;
+    bool retry = stopped && restarts < MAX_RESTARTS;
     hil_link_debug.stack_low_water_bytes = osThreadGetStackSpace(link_task);
-    report_error(error, retry);
+    const char *action = " (restarting)\r\n";
+    if (!retry)
+    {
+      action = stopped ? " (stopped: restart limit)\r\n" : " (stopped: UART abort failed)\r\n";
+    }
+    report_error(error, pending_uart_errors, action);
     if (!retry)
     {
       break;

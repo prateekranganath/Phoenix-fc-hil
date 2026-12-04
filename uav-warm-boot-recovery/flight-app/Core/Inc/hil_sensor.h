@@ -23,6 +23,20 @@ typedef struct
   bool discard_until_delimiter;
 } HilSensorParser;
 
+typedef enum
+{
+  HIL_SENSOR_INCOMPLETE,
+  HIL_SENSOR_VALID,
+  HIL_SENSOR_BAD_SIZE,
+  HIL_SENSOR_BAD_COBS,
+  HIL_SENSOR_BAD_HEADER,
+  HIL_SENSOR_BAD_CRC,
+} HilSensorResult;
+
+/* Reports the rejection reason at a delimiter. Empty delimiters are ignored. */
+HilSensorResult HilSensor_PushByteWithStatus(HilSensorParser *parser, uint8_t byte,
+                                           HilSensorSample *sample);
+
 /* Zero-initialize the parser. Feed bytes in order across any transport boundary.
  * Returns true and writes sample only when a complete valid frame ends.
  */

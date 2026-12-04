@@ -97,6 +97,16 @@ int main(void)
   /* USER CODE BEGIN 2 */
   static const uint8_t boot_message[] = "flight-app boot\r\n";
   (void)HAL_UART_Transmit(&huart2, boot_message, sizeof(boot_message) - 1U, 100U);
+
+#if !HIL_LINK_LOOPBACK && !HIL_LINK_BENCH_TELEMETRY
+  /* One-shot TX wiring check for a serial terminal on the simulator laptop. */
+  static const uint8_t hil_ready[] = "USART1 TX ready | waiting for HIL input\r\n";
+  if (HAL_UART_Transmit(&huart1, hil_ready, sizeof(hil_ready) - 1U, 10U) != HAL_OK)
+  {
+    static const uint8_t hil_tx_error[] = "USART1 startup TX failed\r\n";
+    (void)HAL_UART_Transmit(&huart2, hil_tx_error, sizeof(hil_tx_error) - 1U, 100U);
+  }
+#endif
   /* USER CODE END 2 */
 
   /* Init scheduler */

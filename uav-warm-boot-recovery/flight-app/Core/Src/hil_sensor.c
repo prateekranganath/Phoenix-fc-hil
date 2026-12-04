@@ -58,15 +58,21 @@ static bool decode_cobs(const uint8_t *encoded, uint8_t *decoded)
   return output == SENSOR_DECODED_SIZE;
 }
 
-static bool decode_frame(const uint8_t *encoded, HilSensorSample *sample)
+static HilSensorResult decode_frame(const uint8_t *encoded, HilSensorSample *sample)
 {
   uint8_t decoded[SENSOR_DECODED_SIZE];
-  if (!decode_cobs(encoded, decoded) ||
-      decoded[0] != SENSOR_VERSION || decoded[1] != SENSOR_MESSAGE_TYPE ||
-      decoded[2] != SENSOR_PAYLOAD_SIZE || decoded[3] != 0U ||
-      Hil_Crc32(decoded, SENSOR_CRC_OFFSET) != read_u32_le(&decoded[SENSOR_CRC_OFFSET]))
+  if (!decode_cobs(encoded, decoded))
   {
-    return false;
+    return HIL_SENSOR_BAD_COBS;
+  }
+  if (Hil_Crc32(decoded, SENSOR_CRC_OFFSET) != read_u32_le(&decoded[SENSOR_CRC_OFFSET]))
+  {
+    return HIL_SENSOR_BAD_CRC;
+  }
+  if (decoded[0] != SENSOR_VERSION || decoded[1] != SENSOR_MESSAGE_TYPE ||
+      decoded[2] != SENSOR_PAYLOAD_SIZE || decoded[3] != 0U)
+  {
+    return HIL_SENSOR_BAD_HEADER;
   }
 
   sample->sample_seq = read_u32_le(&decoded[4]);
@@ -78,18 +84,24 @@ static bool decode_frame(const uint8_t *encoded, HilSensorSample *sample)
     sample->accel_m_s2[axis] = read_float_le(&decoded[28U + 4U * axis]);
     sample->mag_uT[axis] = read_float_le(&decoded[40U + 4U * axis]);
   }
-  return true;
+  return HIL_SENSOR_VALID;
 }
 
-bool HilSensor_PushByte(HilSensorParser *parser, uint8_t byte, HilSensorSample *sample)
+HilSensorResult HilSensor_PushByteWithStatus(HilSensorParser *parser, uint8_t byte,
+                                           HilSensorSample *sample)
 {
   if (byte == 0U)
   {
+    bool empty = parser->length == 0U;
     bool complete = parser->length == HIL_SENSOR_ENCODED_SIZE &&
                     !parser->discard_until_delimiter;
     parser->length = 0U;
     parser->discard_until_delimiter = false;
-    return complete && decode_frame(parser->encoded, sample);
+    if (empty)
+    {
+      return HIL_SENSOR_INCOMPLETE;
+    }
+    return complete ? decode_frame(parser->encoded, sample) : HIL_SENSOR_BAD_SIZE;
   }
 
   if (parser->length < HIL_SENSOR_ENCODED_SIZE)
@@ -100,5 +112,10 @@ bool HilSensor_PushByte(HilSensorParser *parser, uint8_t byte, HilSensorSample *
   {
     parser->discard_until_delimiter = true;
   }
-  return false;
+  return HIL_SENSOR_INCOMPLETE;
+}
+
+bool HilSensor_PushByte(HilSensorParser *parser, uint8_t byte, HilSensorSample *sample)
+{
+  return HilSensor_PushByteWithStatus(parser, byte, sample) == HIL_SENSOR_VALID;
 }
