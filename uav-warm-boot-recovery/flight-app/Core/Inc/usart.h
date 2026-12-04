@@ -44,6 +44,9 @@ void MX_USART1_UART_Init(void);
 void MX_USART2_UART_Init(void);
 
 /* USER CODE BEGIN Prototypes */
+void Console_InitLock(void);
+void Console_Lock(void);
+void Console_Unlock(void);
 
 /* USER CODE END Prototypes */
 
