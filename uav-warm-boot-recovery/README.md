@@ -147,3 +147,13 @@ provides the reset-release edge on the chosen setup. Match the first complete
 active reply from the new boot to an RX frame sent after that edge. Report the
 elapsed time, peak tilt and altitude loss over a fixed observation window.
 Record an inhibited cold run with its window length and no recovery time.
+
+### Bootloader recovery handoff
+
+Build the sibling bootloader and flight-app projects with the shared headers in
+the adjacent `shared/` directory. The bootloader checks the RCC flags and both
+retained slots before jumping to the normal app reset vector. It publishes the
+candidate slot and flags at 0x200003F0. The app consumes this handoff once and
+checks the slot and fresh sensor sample before enabling warm control. Use the
+matching pair for recovery trials. A missing handoff gives a cold start.
+For the dashboard reset buttons build the app with HIL_FAULT_INJECTION=1.

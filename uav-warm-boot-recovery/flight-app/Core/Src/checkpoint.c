@@ -3,7 +3,7 @@
 #include <math.h>
 #include <stdatomic.h>
 
-#define COMMIT_MARKER UINT32_C(0x434B5054)
+
 #define EPOCH_TAG UINT32_C(0x45500000)
 _Static_assert(sizeof(RetainedState) <= 1024, "checkpoint reservation exceeded");
 _Static_assert(sizeof(Checkpoint) == 64, "update layout version for format changes");
@@ -17,40 +17,9 @@ static void ordered(void)
 #endif
 }
 
-static bool valid(const volatile CheckpointSlot *slot, Checkpoint *candidate)
-{
-  if (slot->marker != COMMIT_MARKER)
-    return false;
-  *candidate = slot->body;
-  if (candidate->version != 1 ||
-      slot->crc != Hil_Crc32((const uint8_t *)candidate, sizeof(*candidate)))
-    return false;
-  float norm2 = 0;
-  for (unsigned i = 0; i < 4; ++i)
-    norm2 += candidate->q[i] * candidate->q[i];
-  if (!(norm2 >= 0.9801f && norm2 <= 1.0201f))
-    return false;
-  for (unsigned i = 0; i < 3; ++i)
-    if (!(fabsf(candidate->bias[i]) <= 0.1f))
-      return false;
-  return true;
-}
-
 int Checkpoint_Newest(const volatile RetainedState *state, Checkpoint *saved)
 {
-  int newest = -1;
-  for (int i = 0; i < 2; ++i)
-  {
-    Checkpoint candidate;
-    if (valid(&state->slots[i], &candidate) &&
-        (newest < 0 || (candidate.generation != saved->generation &&
-         candidate.generation - saved->generation < UINT32_C(0x80000000))))
-    {
-      *saved = candidate;
-      newest = i;
-    }
-  }
-  return newest;
+  return Checkpoint_Select(state, saved);
 }
 
 void Checkpoint_Clear(volatile RetainedState *state)

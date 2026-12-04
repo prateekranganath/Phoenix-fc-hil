@@ -7,22 +7,24 @@ const BADGE: Record<BootPath, { label: string; color: string }> = {
   WARM_PARTIAL: { label: "WARM-PARTIAL", color: "#f5a524" },
 };
 
-/** Value while measuring shows the live elapsed time since the fault; "-" if there is no fault yet. */
-function ms(v: number | null, live: number | null) {
-  if (v !== null) return `${v.toFixed(0)} ms`;
-  return live !== null ? `${live.toFixed(0)} ms…` : "-";
+function ms(value: number | null, active: boolean) {
+  return value !== null ? `${value.toFixed(0)} ms` : active ? "Pending" : "—";
 }
 
 export function RecoveryMetrics({ t }: { t: Telemetry | null }) {
   if (!t) return <section className="panel"><h2>Recovery</h2>waiting for telemetry…</section>;
   const m = t.metrics;
-  const live = m.active && m.t0 !== null ? (t.t - m.t0) * 1000 : null;
+  const result = m.t0 === null ? "" : m.downtime_ms === null
+    ? (m.active ? "Waiting for a qualifying reply" : "No qualifying reply in the window")
+    : m.time_to_control_ms === null
+      ? (m.active ? "Reply received, waiting for control" : "No active command in the window")
+      : "Control resumed";
   const badge = BADGE[t.mcu.boot_path];
   const mcuState = !t.mcu.online ? "OFFLINE" : t.mcu.ctrl_active ? "CONTROLLING" : "ALIVE (not flying)";
   const rows: [string, string][] = [
-    ["Downtime", ms(m.downtime_ms, live)],
-    ["Time-to-Control", ms(m.time_to_control_ms, live)],
-    ["Settling Time", ms(m.settling_ms, m.settled ? null : live)],
+    ["Downtime", ms(m.downtime_ms, m.active)],
+    ["Time-to-Control", ms(m.time_to_control_ms, m.active)],
+    ["Settling Time", ms(m.settling_ms, m.active)],
     ["Max Tilt", `${m.max_tilt_deg.toFixed(1)}°`],
     ["Attitude Drift", `${m.drift_deg.toFixed(1)}°`],
     ["Altitude", `${t.altitude_m.toFixed(1)} m`],
@@ -38,6 +40,7 @@ export function RecoveryMetrics({ t }: { t: Telemetry | null }) {
         {t.mode === "mock" ? "MCU" : "STM32"}: {mcuState}
         {t.mode !== "mock" && t.mcu.boot_epoch != null ? ` · boot #${t.mcu.boot_epoch}` : ""}
       </div>
+      {result && <div>{result}</div>}
       <dl>
         {rows.map(([k, v]) => (
           <div key={k}><dt>{k}</dt><dd className={k === "Outcome" && t.ground.contact === "crashed" ? "bad" : undefined}>{v}</dd></div>

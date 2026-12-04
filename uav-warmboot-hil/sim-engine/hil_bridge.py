@@ -243,10 +243,12 @@ class HilBridge:
     def send_fault(self, fault, extra_down_ms=0):
         """True if the whole command frame was accepted. Serial errors are counted, never raised."""
         try:
-            self.device.write(encode(CommandFrame(fault, extra_down_ms)))
+            data = encode(CommandFrame(fault, extra_down_ms))
+            self.device.write((b"\x00" if self._resync else b"") + data)
         except OSError as e:
-            self.tx_errors, self.last_error = self.tx_errors + 1, str(e)
+            self.tx_errors, self.last_error, self._resync = self.tx_errors + 1, str(e), True
             return False
+        self._resync = False
         return True
 
     def poll(self, t):

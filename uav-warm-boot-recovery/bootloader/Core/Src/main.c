@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "../../../shared/boot_record.h"
 
 /* USER CODE END Includes */
 
@@ -71,6 +72,20 @@ static void try_start_application(void)
     return;  /* Stay in the bootloader until the next reset. */
   }
 
+  /* Publish the reset decision before entering normal application startup. */
+  const uint32_t flags = RCC->CSR;
+  int candidate = -1;
+  if ((flags & RCC_CSR_SFTRSTF) && !(flags & (RCC_CSR_BORRSTF | RCC_CSR_PORRSTF)))
+  {
+    Checkpoint saved;
+    candidate = Checkpoint_Select((const volatile RetainedState *)0x20000000U, &saved);
+  }
+  BOOT_DECISION->magic = 0;
+  BOOT_DECISION->flags = flags;
+  BOOT_DECISION->slot = candidate;
+  __DMB();
+  BOOT_DECISION->magic = BOOT_RECORD_MAGIC;
+  __DSB();
   __disable_irq();
   SysTick->CTRL = 0U;
   SysTick->LOAD = 0U;
@@ -193,6 +208,20 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  /* Publish the reset decision before entering normal application startup. */
+  const uint32_t flags = RCC->CSR;
+  int candidate = -1;
+  if ((flags & RCC_CSR_SFTRSTF) && !(flags & (RCC_CSR_BORRSTF | RCC_CSR_PORRSTF)))
+  {
+    Checkpoint saved;
+    candidate = Checkpoint_Select((const volatile RetainedState *)0x20000000U, &saved);
+  }
+  BOOT_DECISION->magic = 0;
+  BOOT_DECISION->flags = flags;
+  BOOT_DECISION->slot = candidate;
+  __DMB();
+  BOOT_DECISION->magic = BOOT_RECORD_MAGIC;
+  __DSB();
   __disable_irq();
   while (1)
   {

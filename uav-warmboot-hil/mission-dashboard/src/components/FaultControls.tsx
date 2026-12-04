@@ -21,7 +21,7 @@ const HIL_BUTTONS: Button[] = [
 /** Real resets of the STM32 through test commands (type 3). Only a flight-app built with HIL_FAULT_INJECTION=1
  *  acts on them; the default build ignores them. */
 const FW_BUTTONS: Button[] = [
-  { cmd: "fw_soft_reset", label: "Soft Reset", title: "Reset right after the next checkpoint: expect WARM_FULL in a quiet hover" },
+  { cmd: "fw_soft_reset", label: "Attempt Warm Recovery", title: "Reset right after the next checkpoint: expect WARM_FULL in a quiet hover" },
   { cmd: "fw_torn_write", label: "Torn Write", title: "Reset before the next checkpoint is committed: expect WARM_FULL from the older slot" },
   { cmd: "fw_cold_reset", label: "Cold Reset", title: "Clear both checkpoints, then reset: no trusted attitude, controlling=0" },
 ];

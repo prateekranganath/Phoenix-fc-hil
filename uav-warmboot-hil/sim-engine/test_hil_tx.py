@@ -266,6 +266,21 @@ def test_reset_command_without_effect():
             sim.log.close()
 
 
+def test_reset_write_failure():
+    sim, emu = _hil_sim(fault_injection=True)
+    try:
+        _fly(sim, 0, 100)
+        def fail_write(data):
+            raise OSError("disconnected")
+        emu.write = fail_write
+        sim.command({"cmd": "fw_soft_reset"})
+        sim.step()
+        assert "disconnected" in sim.notice and not sim.metrics.active
+        assert emu.resets == 0
+    finally:
+        sim.log.close()
+
+
 def test_hil_reset_button():
     """The bench case: the board's RESET pressed mid-flight, then Phoenix restarted. Old firmware locks onto the
     running stream after its reset and rejects a stream that restarts at seq 0, so it never flies again (the
@@ -312,7 +327,7 @@ if __name__ == "__main__":
     started = time.time()
     for t in (test_golden, test_sensor_only_no_replies, test_short_write_and_exception, test_pacing, test_link_tests,
               test_hil_closed_loop, test_phoenix_restart_without_board_reset, test_warm_recovery,
-              test_reset_command_without_effect, test_hil_reset_button):
+              test_reset_command_without_effect, test_reset_write_failure, test_hil_reset_button):
         t()
         print(f"PASS {t.__name__}")
     import server

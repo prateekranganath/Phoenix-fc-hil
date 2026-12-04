@@ -435,8 +435,14 @@ static void AttitudeTask(void *argument)
   boot_epoch = Checkpoint_NextEpoch(&retained, power_reset);
   boot_path = RECOVERY_COLD;
   Checkpoint saved = {0};
-  if (!power_reset && (hil_reset_flags & RCC_CSR_SFTRSTF))
-    restore_slot = Checkpoint_Newest(&retained, &saved);
+  if (!power_reset && BOOT_DECISION->magic == BOOT_RECORD_MAGIC &&
+      ((BOOT_DECISION->flags ^ hil_reset_flags) & 0xFE000000U) == 0)
+  {
+    int slot = BOOT_DECISION->slot;
+    if ((slot == 0 || slot == 1) && Checkpoint_Valid(&retained.slots[slot], &saved))
+      restore_slot = slot;
+  }
+  BOOT_DECISION->magic = 0;
   bool restore_pending = restore_slot >= 0;
   if (!restore_pending)
     Checkpoint_Clear(&retained);

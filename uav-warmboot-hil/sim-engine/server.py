@@ -99,6 +99,7 @@ class Sim:
         else:
             self.bridge = HilBridge(self.serial or MockMCU())
         self.rx_pending, self.fault_seq, self.fault_epoch, self.kick_until = [], 0, None, None
+        self.boot_epoch, self.saw_path_none = None, False
         self.fw_fault_deadline, self.notice, self.ever_controlled = None, "", self.mode == "mock"
         self.plant, self.metrics, self.crash_reported = Plant(), RecoveryMetrics(), False
         self.motors = np.full(4, C.HOVER_THROTTLE)    # ESC input; held while no valid control frame
@@ -115,24 +116,37 @@ class Sim:
 
     def command(self, msg):
         """Thread-safe: called from the WebSocket handler."""
+        if not isinstance(msg, dict) or not isinstance(msg.get("cmd"), str):
+            return
+        delay = msg.get("outage_ms", 0)
+        if type(delay) is not int or not 0 <= delay <= 3000:
+            return
         cmd = msg.get("cmd")
         if cmd == "reset" and self.mode != "hil_sensor":
             self.reset_requested.set()
         elif (self.mode == "mock" and cmd in FAULTS) or (self.mode == "hil" and cmd in HIL_FAULTS):
-            self.cmds.put((cmd, int(msg.get("outage_ms", 0))))
+            self.cmds.put((cmd, delay))
         else:
             print(f"[tx] ignored dashboard command {cmd!r} in mode {self.mode}", flush=True)
 
     def inject(self, cmd, outage_ms):
         """Physics thread. Mock: fault command to the twin. HIL: a link fault or a kick on the airframe."""
         p = self.plant
+        if self.metrics.active:
+            return
         self.fault_epoch = None
         if self.mode == "mock":
             self.bridge.send_fault(FAULTS[cmd], outage_ms)
             self.fault_seq = 0
         elif isinstance(HIL_FAULTS[cmd], Fault):          # firmware test command: recovery = a new boot epoch
-            self.bridge.send_fault(HIL_FAULTS[cmd], 0)
-            self.fault_seq, self.fault_epoch = 0, self.boot_epoch
+            if self.boot_epoch is None or not self.ctrl_active or p.t - self.last_frame_t >= C.HIL_ONLINE_TIMEOUT_S:
+                self.notice = "Firmware reset needs a fresh active actuator reply."
+                return
+            if not self.bridge.send_fault(HIL_FAULTS[cmd], 0):
+                self.notice = f"Could not transmit firmware reset: {self.bridge.last_error}"
+                return
+            self.fault_seq = self.tx.first_unsent_seq(self.bridge._seq)
+            self.fault_epoch = self.boot_epoch
             self.fw_fault_deadline, self.notice = p.t + C.FW_FAULT_TIMEOUT_S, ""
         elif HIL_FAULTS[cmd] == "kick":
             p.ext_torque, self.kick_until = C.KICK_TORQUE.copy(), p.t + C.KICK_S
@@ -198,10 +212,14 @@ class Sim:
             self.bridge.send_sensors(p.t, *p.imu())
             frames = self.bridge.poll(p.t)
 
-        drift, after_fault = None, False
+        drift, after_fault, active_after_fault = None, False, False
         for f in frames:
             # Replies in flight at the fault don't count: link faults need a later sample, firmware faults a new boot.
-            after_fault |= f.sample_seq >= self.fault_seq and (self.fault_epoch is None or f.boot_epoch != self.fault_epoch)
+            if not (np.isfinite(f.motors).all() and np.isfinite(f.est_quat).all()):
+                continue
+            qualifies = f.sample_seq >= self.fault_seq and (self.fault_epoch is None or f.boot_epoch != self.fault_epoch)
+            after_fault |= qualifies
+            active_after_fault |= qualifies and f.ctrl_active
             self.last_frame_t, self.boot_epoch = p.t, f.boot_epoch
             self.ever_controlled |= f.ctrl_active
             self.saw_path_none |= self.tx is not None and f.boot_path == BootPath.NONE
@@ -217,7 +235,7 @@ class Sim:
                            "an earlier stream: press Reset Simulation, then press the board's RESET during the pause.")
             print(f"[sim] {self.notice}", flush=True)
         tilt = tilt_deg(p.q)
-        self.metrics.update(p.t, tilt, after_fault, after_fault and self.ctrl_active, -p.pos[2], drift)
+        self.metrics.update(p.t, tilt, after_fault, active_after_fault, -p.pos[2], drift)
         self.snap = self.snapshot(tilt, drift)
 
     def step_paused(self):
