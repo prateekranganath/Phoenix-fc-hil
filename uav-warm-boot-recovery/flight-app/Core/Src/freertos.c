@@ -31,6 +31,7 @@
 #include "attitude_estimator.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Request floating-point formatting from newlib-nano for this console. */
 __asm__(".global _printf_float");
@@ -405,11 +406,15 @@ static void AttitudeTask(void *argument)
 {
   (void)argument;
 
-  /* Bench seed for a relative gyro trajectory. Absolute attitude is unknown
-   * when the simulator starts in flight. Bias is zero until calibration.
-   */
-  static const float bench_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-  static const float bench_bias_rad_s[3] = {0.0f, 0.0f, 0.0f};
+  static const float initial_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+#if HIL_LINK_CONTROL
+  /* Phoenix starts level and north. This fixed bias belongs to its sensor model. */
+  static const float gyro_bias_rad_s[3] = {0.020f, -0.015f, 0.010f};
+  HilController controller = {0};
+  bool control_seeded = false;
+#else
+  static const float gyro_bias_rad_s[3] = {0.0f, 0.0f, 0.0f};
+#endif
 
   AttitudeEstimator estimator = {0};
   bool have_observed_sample = false;
@@ -476,7 +481,7 @@ static void AttitudeTask(void *argument)
 
     if (result == ATTITUDE_ESTIMATOR_DISCONTINUITY || result == ATTITUDE_ESTIMATOR_NEEDS_INIT)
     {
-      if (!AttitudeEstimator_Init(&estimator, bench_q, bench_bias_rad_s,
+      if (!AttitudeEstimator_Init(&estimator, initial_q, gyro_bias_rad_s,
                                   ATTITUDE_MAX_SENSOR_GAP_US))
       {
         Error_Handler();
@@ -493,6 +498,13 @@ static void AttitudeTask(void *argument)
 
     if (result == ATTITUDE_ESTIMATOR_PRIMED)
     {
+#if HIL_LINK_CONTROL
+      /* Accept the known attitude only near simulator time zero. A mid-run
+       * reset or a discontinuity cannot establish a new absolute reference.
+       */
+      control_seeded = !have_usable_sample && sample.sample_time_us <= 25000U &&
+                       sample.sample_seq < 5U;
+#endif
       ++attitude_debug.segments_started;
     }
     else if (result == ATTITUDE_ESTIMATOR_UPDATED)
@@ -513,6 +525,23 @@ static void AttitudeTask(void *argument)
     {
       attitude_debug.samples_skipped += seq_delta - 1U;
     }
+#if HIL_LINK_CONTROL
+    if (control_seeded && result == ATTITUDE_ESTIMATOR_UPDATED)
+    {
+      HilActuator actuator = {.source_sample_seq = sample.sample_seq};
+      float rate_rad_s[3];
+      for (size_t i = 0U; i < 3U; ++i)
+      {
+        rate_rad_s[i] = sample.gyro_rad_s[i] - gyro_bias_rad_s[i];
+      }
+      float dt_s = (float)(sample.sample_time_us - attitude_debug.source_sample_time_us) *
+                   1.0e-6f;
+      memcpy(actuator.q_body_to_ned, estimator.q_body_to_ned, sizeof(actuator.q_body_to_ned));
+      HilController_Update(&controller, actuator.q_body_to_ned, rate_rad_s, dt_s,
+                           actuator.motors);
+      HilLink_PublishActuator(&actuator);
+    }
+#endif
     console_sample = sample;
     for (size_t i = 0U; i < 4U; ++i)
     {

@@ -98,7 +98,7 @@ int main(void)
   static const uint8_t boot_message[] = "flight-app boot\r\n";
   (void)HAL_UART_Transmit(&huart2, boot_message, sizeof(boot_message) - 1U, 100U);
 
-#if !HIL_LINK_LOOPBACK && !HIL_LINK_BENCH_TELEMETRY
+#if !HIL_LINK_LOOPBACK && !HIL_LINK_BENCH_TELEMETRY && !HIL_LINK_CONTROL
   /* One-shot TX wiring check for a serial terminal on the simulator laptop. */
   static const uint8_t hil_ready[] = "USART1 TX ready | waiting for HIL input\r\n";
   if (HAL_UART_Transmit(&huart1, hil_ready, sizeof(hil_ready) - 1U, 10U) != HAL_OK)
