@@ -18,8 +18,7 @@ const HIL_BUTTONS: Button[] = [
   { cmd: "hil_kick", label: "Disturbance Kick", title: "0.1 s torque impulse on the airframe; the STM32 controller must reject it" },
 ];
 
-/** Real resets of the STM32 through test commands (type 3). Only a flight-app built with HIL_FAULT_INJECTION=1
- *  acts on them; the default build ignores them. */
+/** Real resets of the STM32 through test commands (type 3). The current CubeIDE builds enable HIL_FAULT_INJECTION=1 by default. */
 const FW_BUTTONS: Button[] = [
   { cmd: "fw_soft_reset", label: "Attempt Warm Recovery", title: "Reset right after the next checkpoint: expect WARM_FULL in a quiet hover" },
   { cmd: "fw_torn_write", label: "Torn Write", title: "Reset before the next checkpoint is committed: expect WARM_FULL from the older slot" },
@@ -59,7 +58,7 @@ export function FaultControls({ onFault, onReset, disabled, faulted, mode, link,
       </label>
       {hil && (
         <>
-          <div className="sub-h">Firmware resets (test build: HIL_FAULT_INJECTION=1)</div>
+          <div className="sub-h">Firmware resets</div>
           <div className="btn-row three">
             {FW_BUTTONS.map((b) => (
               <button key={b.cmd} title={b.title} disabled={disabled || mode === "hil_sensor"} onClick={() => onFault(b.cmd, 0)}>

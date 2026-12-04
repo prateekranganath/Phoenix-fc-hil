@@ -134,12 +134,12 @@ boot epoch modulo 128. Path 1 means COLD, 2 means WARM_FULL. USART2 reports raw
 RCC flags, the selected checkpoint slot and source sequence, and the decision.
 Power resets and pin-only resets start cold. No watchdog is enabled for this trial.
 
-For the matched software-reset and torn-write trials only, add
-`HIL_FAULT_INJECTION=1` to the flight-app configuration and rebuild. On an active
+The CubeIDE Debug and Release builds enable `HIL_FAULT_INJECTION=1` for
+Phoenix HIL fault trials. On an active
 stream send one CRC-valid v1 type 3 frame with payload `<BH>` (fault ID, zero delay).
 ID 5 resets after the next active checkpoint, ID 4 clears the records at the
 same point and resets, and ID 3 resets before publishing the next commit marker.
-The default build rejects these commands. Use the same test binary for all three.
+Set `HIL_FAULT_INJECTION=0` in CubeIDE to disable the commands. Use the same binary for all three trials.
 
 Keep the original flashed baseline until the 60 s two-laptop capture is recorded.
 For every reset trial capture NRST, USART1 RX and TX together. Verify that NRST
@@ -156,4 +156,3 @@ retained slots before jumping to the normal app reset vector. It publishes the
 candidate slot and flags at 0x200003F0. The app consumes this handoff once and
 checks the slot and fresh sensor sample before enabling warm control. Use the
 matching pair for recovery trials. A missing handoff gives a cold start.
-For the dashboard reset buttons build the app with HIL_FAULT_INJECTION=1.

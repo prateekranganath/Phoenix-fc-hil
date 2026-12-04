@@ -55,6 +55,7 @@
 									<listOptionValue builtIn="false" value="USER_VECT_TAB_ADDRESS"/>
 									<listOptionValue builtIn="false" value="VECT_TAB_OFFSET=0x8000U"/>
 									<listOptionValue builtIn="false" value="HIL_LINK_CONTROL=1"/>
+									<listOptionValue builtIn="false" value="HIL_FAULT_INJECTION=1"/>
 								</option>
 								<option IS_BUILTIN_EMPTY="false" IS_VALUE_EMPTY="false" id="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.option.includepaths.914216225" name="Include paths (-I)" superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.option.includepaths" useByScannerDiscovery="false" valueType="includePath">
 									<listOptionValue builtIn="false" value="../Core/Inc"/>
@@ -148,6 +149,7 @@
 									<listOptionValue builtIn="false" value="USER_VECT_TAB_ADDRESS"/>
 									<listOptionValue builtIn="false" value="VECT_TAB_OFFSET=0x8000U"/>
 									<listOptionValue builtIn="false" value="HIL_LINK_CONTROL=1"/>
+									<listOptionValue builtIn="false" value="HIL_FAULT_INJECTION=1"/>
 								</option>
 								<option IS_BUILTIN_EMPTY="false" IS_VALUE_EMPTY="false" id="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.option.includepaths.1062013294" name="Include paths (-I)" superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.option.includepaths" useByScannerDiscovery="false" valueType="includePath">
 									<listOptionValue builtIn="false" value="../Core/Inc"/>

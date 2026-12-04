@@ -19,7 +19,7 @@ Dashboard -> server (WebSocket text): {"cmd": <fault>, "outage_ms": 0}
     mock: "iwdg_hang" | "wwdg_overrun" | "torn_write" | "cold_boot";  {"cmd": "reset"} restarts the flight
     hil:  "hil_outage" | "hil_late" | "hil_corrupt" | "hil_kick"     (outage_ms 0 = HIL_FAULT_DEFAULT_S)
           "fw_soft_reset" | "fw_torn_write" | "fw_cold_reset"   command frames (type 3) for firmware built with
-          HIL_FAULT_INJECTION=1 (a8f068a); default builds ignore them. Recovery counts only replies from the new
+          HIL_FAULT_INJECTION=1 (the current CubeIDE build default). Recovery counts only replies from the new
           boot epoch (flags bits 1-7), so a reply in flight at the reset never counts.
 Server -> dashboard: one JSON snapshot per tick, see Sim.snapshot().
 """
