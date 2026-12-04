@@ -21,6 +21,13 @@
 #error "Select only one HIL USART1 transmit mode"
 #endif
 
+#if HIL_LINK_CONTROL
+extern uint32_t hil_reset_flags;
+#if HIL_FAULT_INJECTION
+HilSensorResult HilLink_TakeFault(void);
+#endif
+#endif
+
 void HilLink_Task(void *argument);
 
 #if !HIL_LINK_LOOPBACK

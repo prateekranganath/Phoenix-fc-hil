@@ -47,6 +47,9 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+#if HIL_LINK_CONTROL
+uint32_t hil_reset_flags;
+#endif
 
 /* USER CODE END PV */
 
@@ -70,6 +73,10 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
+#if HIL_LINK_CONTROL
+  hil_reset_flags = RCC->CSR;
+  RCC->CSR |= RCC_CSR_RMVF;
+#endif
 
   /* USER CODE END 1 */
 

@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef HIL_FAULT_INJECTION
+#define HIL_FAULT_INJECTION 0
+#endif
+
 #define HIL_SENSOR_ENCODED_SIZE 57U
 
 typedef struct
@@ -31,6 +35,9 @@ typedef enum
   HIL_SENSOR_BAD_COBS,
   HIL_SENSOR_BAD_HEADER,
   HIL_SENSOR_BAD_CRC,
+#if HIL_FAULT_INJECTION
+  HIL_TEST_TORN, HIL_TEST_COLD, HIL_TEST_RESET,
+#endif
 } HilSensorResult;
 
 /* Reports the rejection reason at a delimiter. Empty delimiters are ignored. */

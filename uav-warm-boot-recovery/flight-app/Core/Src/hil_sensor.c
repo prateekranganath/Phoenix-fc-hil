@@ -28,16 +28,16 @@ static float read_float_le(const uint8_t *bytes)
   return value;
 }
 
-static bool decode_cobs(const uint8_t *encoded, uint8_t *decoded)
+static bool decode_cobs(const uint8_t *encoded, size_t length, uint8_t *decoded, size_t decoded_size)
 {
   size_t input = 0U;
   size_t output = 0U;
-  while (input < HIL_SENSOR_ENCODED_SIZE)
+  while (input < length)
   {
     /* Delimiters never enter encoded[]. A frame this short cannot use 0xFF. */
     size_t count = (size_t)encoded[input++] - 1U;
-    if (count > HIL_SENSOR_ENCODED_SIZE - input ||
-        count > SENSOR_DECODED_SIZE - output)
+    if (count > length - input ||
+        count > decoded_size - output)
     {
       return false;
     }
@@ -46,22 +46,22 @@ static bool decode_cobs(const uint8_t *encoded, uint8_t *decoded)
     input += count;
     output += count;
 
-    if (input < HIL_SENSOR_ENCODED_SIZE)
+    if (input < length)
     {
-      if (output == SENSOR_DECODED_SIZE)
+      if (output == decoded_size)
       {
         return false;
       }
       decoded[output++] = 0U;
     }
   }
-  return output == SENSOR_DECODED_SIZE;
+  return output == decoded_size;
 }
 
 static HilSensorResult decode_frame(const uint8_t *encoded, HilSensorSample *sample)
 {
   uint8_t decoded[SENSOR_DECODED_SIZE];
-  if (!decode_cobs(encoded, decoded))
+  if (!decode_cobs(encoded, HIL_SENSOR_ENCODED_SIZE, decoded, sizeof(decoded)))
   {
     return HIL_SENSOR_BAD_COBS;
   }
@@ -92,6 +92,29 @@ HilSensorResult HilSensor_PushByteWithStatus(HilSensorParser *parser, uint8_t by
 {
   if (byte == 0U)
   {
+#if HIL_FAULT_INJECTION
+    if (parser->length == 12U && !parser->discard_until_delimiter)
+    {
+      uint8_t command[11];
+      parser->length = 0;
+      if (!decode_cobs(parser->encoded, 12, command, sizeof(command)))
+        return HIL_SENSOR_BAD_COBS;
+      if (read_u32_le(command + 7) != Hil_Crc32(command, 7))
+        return HIL_SENSOR_BAD_CRC;
+      /* Only immediate test commands are supported in the software-reset trials. */
+      if (command[0] == 1 && command[1] == 3 && command[2] == 3 && command[3] == 0 &&
+          command[5] == 0 && command[6] == 0)
+      {
+        switch (command[4])
+        {
+        case 3: return HIL_TEST_TORN;
+        case 4: return HIL_TEST_COLD;
+        case 5: return HIL_TEST_RESET;
+        }
+      }
+      return HIL_SENSOR_BAD_HEADER;
+    }
+#endif
     bool empty = parser->length == 0U;
     bool complete = parser->length == HIL_SENSOR_ENCODED_SIZE &&
                     !parser->discard_until_delimiter;
