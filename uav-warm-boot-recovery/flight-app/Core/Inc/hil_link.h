@@ -12,8 +12,13 @@
 #define HIL_LINK_BENCH_TELEMETRY 0
 #endif
 
-#if HIL_LINK_LOOPBACK && HIL_LINK_BENCH_TELEMETRY
-#error "Select either HIL loopback or bench telemetry"
+/* Define HIL_LINK_CONTROL=1 for the Phoenix simulator's actuator output. */
+#ifndef HIL_LINK_CONTROL
+#define HIL_LINK_CONTROL 0
+#endif
+
+#if (HIL_LINK_LOOPBACK + HIL_LINK_BENCH_TELEMETRY + HIL_LINK_CONTROL) > 1
+#error "Select only one HIL USART1 transmit mode"
 #endif
 
 void HilLink_Task(void *argument);
@@ -43,6 +48,13 @@ bool HilLink_GetLatestSensor(HilSensorSample *sample);
 
 /* Latest-only queue for bench telemetry. Call from task context. */
 void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude);
+#endif
+
+#if HIL_LINK_CONTROL
+#include "hil_control.h"
+
+/* Latest-only queue for Phoenix actuator frames. Call from task context. */
+void HilLink_PublishActuator(const HilActuator *actuator);
 #endif
 
 #endif

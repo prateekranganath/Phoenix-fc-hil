@@ -14,10 +14,10 @@
 #define RESTART_DELAY  pdMS_TO_TICKS(10U)
 #define RESTART_WINDOW pdMS_TO_TICKS(1000U)
 
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
 #define TX_COMPLETE    (1U << 1)
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
 #define TX_PENDING     (1U << 3)
 #endif
 
@@ -79,37 +79,58 @@ static volatile bool link_active;
 static volatile uint32_t rx_produced;
 static volatile uint32_t pending_uart_errors;
 
-#if HIL_LINK_BENCH_TELEMETRY
-static HilBenchAttitude pending_attitude;
-static bool attitude_pending;
-/* Byte zero can resynchronize the receiver after an interrupted TX. */
-static uint8_t attitude_tx_buffer[1U + HIL_BENCH_ATTITUDE_WIRE_SIZE];
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
+#if HIL_LINK_CONTROL
+#define TX_FRAME_SIZE HIL_ACTUATOR_WIRE_SIZE
+#else
+#define TX_FRAME_SIZE HIL_BENCH_ATTITUDE_WIRE_SIZE
+#endif
+static uint8_t pending_frame[TX_FRAME_SIZE];
+static bool frame_pending;
+/* Byte zero resynchronizes Phoenix after an interrupted TX. */
+static uint8_t frame_tx_buffer[1U + TX_FRAME_SIZE];
 
-void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude)
+static void publish_frame(const uint8_t wire[TX_FRAME_SIZE])
 {
   taskENTER_CRITICAL();
   if (link_active)
   {
-    pending_attitude = *attitude;
-    attitude_pending = true;
+    memcpy(pending_frame, wire, sizeof(pending_frame));
+    frame_pending = true;
     /* Keep the task handle valid until the notification has been posted. */
     (void)osThreadFlagsSet(link_task, TX_PENDING);
   }
   taskEXIT_CRITICAL();
 }
 
-static bool take_pending_attitude(HilBenchAttitude *attitude)
+static bool take_pending_frame(void)
 {
   taskENTER_CRITICAL();
-  bool pending = attitude_pending;
+  bool pending = frame_pending;
   if (pending)
   {
-    *attitude = pending_attitude;
-    attitude_pending = false;
+    memcpy(&frame_tx_buffer[1], pending_frame, sizeof(pending_frame));
+    frame_pending = false;
   }
   taskEXIT_CRITICAL();
   return pending;
 }
+
+#if HIL_LINK_CONTROL
+void HilLink_PublishActuator(const HilActuator *actuator)
+{
+  uint8_t wire[TX_FRAME_SIZE];
+  HilActuator_Encode(actuator, wire);
+  publish_frame(wire);
+}
+#else
+void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude)
+{
+  uint8_t wire[TX_FRAME_SIZE];
+  HilBenchAttitude_Encode(attitude, wire);
+  publish_frame(wire);
+}
+#endif
 #endif
 
 /* The UART and DMA interrupts share a preemption priority.
@@ -148,7 +169,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *uart, uint16_t size)
   }
 }
 
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart)
 {
   if (uart == &huart1 && link_active)
@@ -179,13 +200,13 @@ static const char *run_link(void)
 {
   uint32_t consumed = 0U;
   uint32_t wait_flags = RX_PROGRESS | UART_ERROR;
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
   wait_flags |= TX_COMPLETE;
   bool tx_busy = false;
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
   wait_flags |= TX_PENDING;
-  bool sync_tx = hil_link_debug.restart_attempts != 0U;
+  bool sync_tx = HIL_LINK_CONTROL || hil_link_debug.restart_attempts != 0U;
 #endif
 #if !HIL_LINK_LOOPBACK
   HilSensorParser parser = {0};
@@ -226,23 +247,21 @@ static const char *run_link(void)
       hil_link_debug.stack_low_water_bytes = osThreadGetStackSpace(link_task);
       last_stack_check = now;
     }
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
     if ((flags & TX_COMPLETE) != 0U)
     {
       tx_busy = false;
     }
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
-    HilBenchAttitude attitude;
-    if (!tx_busy && take_pending_attitude(&attitude))
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
+    if (!tx_busy && take_pending_frame())
     {
-      HilBenchAttitude_Encode(&attitude, &attitude_tx_buffer[1]);
       uint16_t offset = sync_tx ? 0U : 1U;
-      if (HAL_UART_Transmit_DMA(&huart1, &attitude_tx_buffer[offset],
-                               (uint16_t)(sizeof(attitude_tx_buffer) - offset)) != HAL_OK)
+      if (HAL_UART_Transmit_DMA(&huart1, &frame_tx_buffer[offset],
+                               (uint16_t)(sizeof(frame_tx_buffer) - offset)) != HAL_OK)
       {
         ++hil_link_debug.tx_start_failures;
-        return "bench telemetry TX DMA start failed";
+        return "HIL frame TX DMA start failed";
       }
       sync_tx = false;
       tx_busy = true;
@@ -331,8 +350,8 @@ static HAL_StatusTypeDef stop_link(void)
 #if !HIL_LINK_LOOPBACK
   latest_sensor_valid = false;
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
-  attitude_pending = false;
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
+  frame_pending = false;
 #endif
   taskEXIT_CRITICAL();
 
